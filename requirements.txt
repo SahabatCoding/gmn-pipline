@@ -2,3 +2,4 @@ mysql-connector-python
 psycopg[binary]
 pytest
 psutil
+python-dotenv
