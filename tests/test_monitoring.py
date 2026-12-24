@@ -2,8 +2,9 @@ from decimal import Decimal
 
 import pytest
 
-from config import load_settings
-from monitoring import connect_datamart, insert_monitoring, read_source
+from etl.config import load_settings
+from etl.monitoring.destination import connect_datamart, insert_monitoring
+from etl.monitoring.source import read_source
 
 
 @pytest.fixture
@@ -11,7 +12,7 @@ def datamart():
     with connect_datamart(load_settings()) as db:
         assert db.execute(
             "SELECT to_regclass('etl_monitoring.monitoring')"
-        ).fetchone()[0] is not None, "Jalankan schema.sql di datamart_dev terlebih dahulu"
+        ).fetchone()[0] is not None, "Jalankan sql/schema.sql di datamart_dev terlebih dahulu"
         db.rollback()
         yield db
 

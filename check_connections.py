@@ -1,24 +1,7 @@
 from contextlib import closing
 
-import mysql.connector
-import psycopg
-
-from config import ConfigError, database_config, load_settings
-
-
-def connect_mysql(options):
-    return mysql.connector.connect(**options, connection_timeout=5)
-
-
-def connect_postgres(options):
-    return psycopg.connect(
-        host=options["host"],
-        port=options["port"],
-        dbname=options["database"],
-        user=options["user"],
-        password=options["password"],
-        connect_timeout=5,
-    )
+from etl.config import ConfigError, database_config, load_settings
+from etl.connections import connect_mysql, connect_postgres
 
 
 def check_database(settings, name, prefix, connect):
