@@ -31,7 +31,7 @@ Variabel lingkungan sistem mengungguli nilai di `.env`, termasuk jika nilainya k
 
 ## Pengujian
 
-Jalankan `python -m pytest -q tests/test_config.py` untuk menguji konfigurasi dan penanganan kegagalan tanpa server database.
+Jalankan `python -m pytest -q tests/test_config.py tests/test_connections.py` untuk menguji konfigurasi dan penanganan kegagalan tanpa server database.
 
 Jalankan `python check_connections.py` untuk memeriksa kedua server dengan batas waktu koneksi lima detik per server. Kode keluar 0 berarti keduanya berhasil.
 
@@ -62,7 +62,7 @@ Pengujian lokal menggunakan server sementara MySQL 8.0 dan PostgreSQL 18.
 
 ## Tahap 3 — Monitoring agregat MySQL
 
-Atur `MYSQL_DATABASE` di `.env` ke database yang berisi tabel `trans_gadai` dan `POSTGRES_DATABASE=datamart_dev`. Jalankan [schema.sql](schema.sql) di `datamart_dev` untuk menyiapkan tabel `etl_monitoring.monitoring`.
+Atur `MYSQL_DATABASE` di `.env` ke database yang berisi tabel `trans_gadai` dan `POSTGRES_DATABASE=datamart_dev`. Jalankan [sql/schema.sql](sql/schema.sql) di `datamart_dev` untuk menyiapkan tabel `etl_monitoring.monitoring`.
 
 Jalankan `python -m pytest -v` dengan kedua server aktif. Tes integrasi membaca agregat dari MySQL, memeriksa hasil insert di PostgreSQL, lalu menjalankan `ROLLBACK` dan memastikan ID uji sudah tidak ditemukan. Nomor urut ID dapat melompat setelah pengujian.
 

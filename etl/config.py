@@ -9,7 +9,7 @@ class ConfigError(ValueError):
     pass
 
 
-def load_settings(path=Path(__file__).with_name(".env")):
+def load_settings(path=Path(__file__).resolve().parents[1] / ".env"):
     local = dotenv_values(path, interpolate=False, encoding="utf-8-sig")
     return {**local, **os.environ}
 
