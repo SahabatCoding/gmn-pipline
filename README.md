@@ -1,0 +1,61 @@
+# Pemeriksaan koneksi MySQL dan PostgreSQL
+
+Gunakan Python untuk memeriksa akses ke MySQL (sumber) dan PostgreSQL (tujuan). Perintah ini menjalankan `SELECT 1` di setiap database lalu menutup koneksi.
+
+## Instalasi
+
+Jalankan dari folder proyek di PowerShell. Proyek ini diuji dengan Python 3.14.
+
+```powershell
+if (-not (Test-Path .venv)) { python -m venv .venv }
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+## Konfigurasi lokal
+
+Siapkan dua server aktif dan akun yang dapat mengakses database yang dituju. Isi `.env` dengan pengaturan berikut.
+
+| MySQL | PostgreSQL | Nilai |
+| --- | --- | --- |
+| MYSQL_HOST | POSTGRES_HOST | Alamat server, misalnya `127.0.0.1` |
+| MYSQL_PORT | POSTGRES_PORT | Port server, biasanya 3306 dan 5432 |
+| MYSQL_DATABASE | POSTGRES_DATABASE | Nama database yang sudah tersedia |
+| MYSQL_USER | POSTGRES_USER | Nama pengguna |
+| MYSQL_PASSWORD | POSTGRES_PASSWORD | Kata sandi akun |
+
+Jika PostgreSQL mengizinkan koneksi tanpa kata sandi, biarkan `POSTGRES_PASSWORD=` kosong atau hapus baris tersebut. Jika server meminta kata sandi, isi `POSTGRES_PASSWORD`. Semua pengaturan lainnya wajib diisi.
+
+Variabel lingkungan sistem mengungguli nilai di `.env`, termasuk jika nilainya kosong. Simpan kredensial hanya di lingkungan lokal. Git mengabaikan `.env`.
+
+## Pengujian
+
+Jalankan `python -m pytest -q` untuk menguji konfigurasi dan penanganan kegagalan tanpa server database.
+
+Jalankan `python check_connections.py` untuk memeriksa kedua server dengan batas waktu koneksi lima detik per server. Kode keluar 0 berarti keduanya berhasil.
+
+```text
+MySQL: OK
+PostgreSQL: OK
+```
+
+Jika salah satu gagal, perintah tetap memeriksa server lainnya dan mengembalikan kode keluar 1. Contoh hasil jika `MYSQL_PORT` diisi 0 saat PostgreSQL tersedia:
+
+```text
+MySQL: GAGAL - MYSQL_PORT harus berupa angka 1-65535
+PostgreSQL: OK
+```
+
+Jika koneksi gagal, periksa status server, alamat, port, nama database, dan kredensial untuk database yang dilaporkan.
+
+## Hasil uji tahap 2
+
+Pengujian lokal menggunakan server sementara MySQL 8.0 dan PostgreSQL 18.
+
+| Skenario | MySQL | PostgreSQL | Kode keluar |
+| --- | --- | --- | --- |
+| Konfigurasi valid | OK | OK | 0 |
+| Port MySQL 0 | Gagal validasi | OK | 1 |
+| Kata sandi MySQL salah | Gagal terhubung | OK | 1 |
+| Kata sandi PostgreSQL salah | OK | Gagal terhubung | 1 |
