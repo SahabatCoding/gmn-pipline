@@ -1,6 +1,8 @@
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
+from psycopg.errors import NotNullViolation
 
 from etl.config import load_settings
 from etl.monitoring.destination import connect_datamart, insert_monitoring
@@ -33,7 +35,9 @@ def check_insert(db, count, total):
         assert row is not None
         assert row[:3] == (count, total, "PENDING")
         assert row[3] is not None
-        assert row[4:] == (None, None, None, None, None)
+        assert isinstance(row[4], UUID)
+        assert row[5:] == (None, None, None, None)
+        return row[4]
     finally:
         db.rollback()
         if row_id is not None:
@@ -46,6 +50,26 @@ def check_insert(db, count, total):
 def test_mysql_to_monitoring(datamart):
     count, total = read_source(load_settings())
     check_insert(datamart, count, total)
+
+
+def test_each_insert_generates_a_new_batch_id(datamart):
+    first = check_insert(datamart, 1, Decimal("10.00"))
+    second = check_insert(datamart, 1, Decimal("10.00"))
+    assert first != second
+
+
+def test_batch_id_cannot_be_null(datamart):
+    try:
+        assert datamart.execute(
+            "SELECT 1 FROM etl_monitoring.monitoring WHERE batch_id IS NULL LIMIT 1"
+        ).fetchone() is None
+        with pytest.raises(NotNullViolation) as error:
+            datamart.execute(
+                "INSERT INTO etl_monitoring.monitoring (batch_id) VALUES (NULL)"
+            )
+        assert error.value.diag.column_name == "batch_id"
+    finally:
+        datamart.rollback()
 
 
 @pytest.mark.parametrize("count,total", [(0, None), (2, Decimal("123456789012345.67"))])
