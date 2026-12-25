@@ -22,7 +22,7 @@ def datamart():
 def check_insert(db, count, total):
     row_id = None
     try:
-        row_id = insert_monitoring(db, count, total)
+        row_id, batch_id = insert_monitoring(db, count, total)
         row = db.execute(
             """
             SELECT source_count, source_sum, status, created_at,
@@ -36,6 +36,7 @@ def check_insert(db, count, total):
         assert row[:3] == (count, total, "PENDING")
         assert row[3] is not None
         assert isinstance(row[4], UUID)
+        assert row[4] == batch_id
         assert row[5:] == (None, None, None, None)
         return row[4]
     finally:

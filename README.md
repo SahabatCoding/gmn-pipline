@@ -67,3 +67,21 @@ Atur `MYSQL_DATABASE` di `.env` ke database yang berisi tabel `trans_gadai` dan 
 Jalankan `python -m pytest -v` dengan kedua server aktif. Tes integrasi membaca agregat dari MySQL, memeriksa hasil insert di PostgreSQL, lalu menjalankan `ROLLBACK` dan memastikan ID uji sudah tidak ditemukan. Nomor urut ID dapat melompat setelah pengujian.
 
 Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kolom `source_count` berisi `COUNT(noSbg)` dan `source_sum` berisi `SUM(nilaiPinjaman)`. Status awalnya `PENDING`.
+
+## Transfer harian ke partisi PostgreSQL
+
+Jalankan [sql/schema.sql](sql/schema.sql) di `datamart_dev` untuk menyiapkan tabel induk sebelum transfer atau tes integrasi. Jalankan perintah berikut satu kali untuk tanggal data yang diinginkan.
+
+```powershell
+python staging.py --as-of-date 2026-12-24
+```
+
+Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQL. Perintah ini membuat baris monitoring sendiri. Setiap batch berisi 1–20 baris dan menggunakan UUID monitoring yang sama. Terminal menampilkan jumlah baris, RAM proses Python setelah fetch dan insert (RSS dalam MiB), serta durasi dari awal fetch sampai pengukuran RAM kedua.
+
+Setelah batch terakhir, proses membandingkan `COUNT(noSbg)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
+
+- Jika cocok, staging menjadi partisi `bronze_promas.trans_gadai_YYYYMMDD`. Sumber kosong menghasilkan partisi kosong tanpa pengukuran batch.
+- Jika berbeda, perintah mengembalikan kode keluar 1 dan menyimpan `bronze_promas.staging_trans_gadai` untuk diperiksa bersama baris monitoring berdasarkan UUID yang ditampilkan.
+- Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti. Kesalahan database membatalkan transaksi transfer.
+
+Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes membatalkan perubahan data dan partisi melalui rollback.

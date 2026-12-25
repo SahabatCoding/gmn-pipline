@@ -14,8 +14,8 @@ def insert_monitoring(db, count, total):
         """
         INSERT INTO etl_monitoring.monitoring (source_count, source_sum)
         VALUES (%s, %s)
-        RETURNING id
+        RETURNING id, batch_id
         """,
         (count, total),
     )
-    return result.fetchone()[0]
+    return result.fetchone()
