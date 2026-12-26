@@ -15,6 +15,20 @@ CREATE TABLE IF NOT EXISTS etl_monitoring.monitoring (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS etl_monitoring.batch_runs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    monitoring_id BIGINT NOT NULL REFERENCES etl_monitoring.monitoring(id),
+    batch_number INTEGER NOT NULL CHECK (batch_number > 0),
+    row_count INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0),
+    duration_seconds NUMERIC(12,3),
+    memory_mb NUMERIC(12,2),
+    status VARCHAR(20) NOT NULL DEFAULT 'RUNNING'
+        CHECK (status IN ('RUNNING', 'SUCCESS', 'FAILED')),
+    error_message TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (monitoring_id, batch_number)
+);
+
 -- Upgrade existing tables without replacing previously assigned batch IDs.
 ALTER TABLE etl_monitoring.monitoring
     ALTER COLUMN batch_id SET DEFAULT gen_random_uuid();

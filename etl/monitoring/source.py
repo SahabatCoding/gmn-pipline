@@ -5,7 +5,7 @@ from etl.connections import connect_mysql
 def read_aggregates(cursor):
     cursor.execute(
         """
-        SELECT COUNT(noSbg) AS source_count, SUM(nilaiPinjaman) AS source_sum
+        SELECT COUNT(noSbg) AS source_count, SUM(nilaiPinjaman) AS source_sum, COUNT(*)
         FROM trans_gadai
         """
     )
@@ -15,4 +15,5 @@ def read_aggregates(cursor):
 def read_source(settings):
     with connect_mysql(database_config(settings, "MYSQL")) as db:
         with db.cursor() as cursor:
-            return read_aggregates(cursor)
+            count, total, _ = read_aggregates(cursor)
+            return count, total

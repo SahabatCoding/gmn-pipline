@@ -12,8 +12,8 @@ from etl.staging.service import transfer
 
 def print_metrics(metrics):
     print(
-        f"{metrics.row_count} baris | RAM extract {metrics.extract_mib:.2f} MiB | "
-        f"RAM load {metrics.load_mib:.2f} MiB | {metrics.duration_seconds:.6f} detik"
+        f"{metrics.row_count} baris | RAM {metrics.memory_mb:.2f} MiB | "
+        f"{metrics.duration_seconds:.3f} detik"
     )
 
 

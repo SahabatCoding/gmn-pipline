@@ -4,11 +4,11 @@ from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
-from psycopg.errors import ForeignKeyViolation, NotNullViolation, UniqueViolation
+from psycopg.errors import CheckViolation, ForeignKeyViolation, NotNullViolation, UniqueViolation
 
 from etl.config import load_settings
 from etl.monitoring.destination import connect_datamart, insert_monitoring
-from etl.staging import service
+from etl.staging import batch_runs, service
 from etl.staging.destination import (
     create_staging,
     insert_details,
@@ -32,6 +32,7 @@ def source_cursor(rows):
     cursor.fetchone.return_value = (
         sum(row[1] is not None for row in rows),
         sum(amounts) if amounts else None,
+        len(rows),
     )
     cursor.fetchmany.side_effect = [rows[i:i + 20] for i in range(0, len(rows), 20)] + [[]]
     return cursor
@@ -100,11 +101,25 @@ def test_transfer(db, size, sizes):
     batch_id, matches = service.transfer(source, db, DAY, metrics.append)
     assert matches
     assert [m.row_count for m in metrics] == sizes
-    assert all(m.duration_seconds >= 0 and m.extract_mib > 0 and m.load_mib > 0 for m in metrics)
-    assert source.execute.call_count == 2
-    assert source.fetchmany.call_count == len(sizes) + 1
+    assert all(m.duration_seconds >= 0 and m.memory_mb > 0 for m in metrics)
+    assert source.execute.call_count == (2 if size else 1)
+    assert source.fetchmany.call_count == len(sizes)
     assert all(call.args == (20,) for call in source.fetchmany.call_args_list)
-    count, total = source.fetchone.return_value
+    count, total, _ = source.fetchone.return_value
+    runs = db.execute(
+        """
+        SELECT batch_number, row_count, b.status, error_message, duration_seconds, memory_mb
+        FROM etl_monitoring.batch_runs b JOIN etl_monitoring.monitoring m ON m.id = b.monitoring_id
+        WHERE m.batch_id = %s ORDER BY batch_number
+        """,
+        (batch_id,),
+    ).fetchall()
+    assert [run[:4] for run in runs] == [
+        (i, n, "SUCCESS", None) for i, n in enumerate(sizes, 1)
+    ]
+    for run, metric in zip(runs, metrics):
+        assert float(run[4]) == pytest.approx(metric.duration_seconds, abs=0.00051)
+        assert float(run[5]) == pytest.approx(metric.memory_mb, abs=0.0051)
     assert validation_row(db, batch_id) == (count, total, 0, None if total is None else 0)
     assert not relation_exists(db, "staging_trans_gadai")
     assert relation_exists(db, partition_name(DAY))
@@ -129,7 +144,7 @@ def test_transfer(db, size, sizes):
 )
 def test_mismatch_keeps_staging(db, source_total, rows, expected):
     source = source_cursor(rows)
-    source.fetchone.return_value = source_total
+    source.fetchone.return_value = (*source_total, len(rows))
     batch_id, matches = service.transfer(source, db, DAY)
     assert not matches
     assert validation_row(db, batch_id) == expected
@@ -144,9 +159,9 @@ def test_mismatch_keeps_staging(db, source_total, rows, expected):
 
 def test_measurement_order(monkeypatch):
     events = []
-    times = iter([1, 4, 10, 12, 13])
-    samples = iter([32, 35, 36, 37])
-    batches = iter([make_rows(20), make_rows(1), []])
+    times = iter([1, 4, 10, 12])
+    samples = iter([35, 37])
+    batches = iter([make_rows(20), make_rows(1)])
 
     def clock():
         events.append("time")
@@ -166,13 +181,15 @@ def test_measurement_order(monkeypatch):
     monkeypatch.setattr(service, "perf_counter", clock)
     monkeypatch.setattr(service.psutil, "Process", lambda: SimpleNamespace(memory_info=memory))
     monkeypatch.setattr(service, "insert_details", lambda *args: events.append("insert"))
-    metrics = list(service.load_batches(source, MagicMock(), uuid4(), DAY))
+    monkeypatch.setattr(service, "start_batch", lambda *args: events.append("running"))
+    monkeypatch.setattr(service, "mark_loaded", lambda *args: events.append("success"))
+    metrics = list(service.load_batches(source, MagicMock(), 1, uuid4(), DAY, 21))
     assert metrics == [
-        service.BatchMetrics(20, 32, 35, 3),
-        service.BatchMetrics(1, 36, 37, 2),
+        service.BatchMetrics(20, 35, 3),
+        service.BatchMetrics(1, 37, 2),
     ]
-    cycle = ["time", "fetch", "rss", "insert", "rss", "time"]
-    assert events == ["select"] + cycle * 2 + ["time", "fetch"]
+    end = ["fetch", "insert", "time", "rss", "success"]
+    assert events == ["running", "time", "select"] + end + ["running", "time"] + end
 
 
 @pytest.mark.parametrize("column", ["batch_id", "as_of_date", "idGadai"])
@@ -214,10 +231,19 @@ def test_second_batch_failure(db):
     rows = make_rows(20)
     metrics = []
     with pytest.raises(UniqueViolation):
-        service.transfer(source_cursor(rows + [rows[0]]), db, DAY, metrics.append)
+        service.transfer(source_cursor(rows + [make_rows(21)[20], rows[0]]), db, DAY, metrics.append)
     assert [m.row_count for m in metrics] == [20]
-    assert not relation_exists(db, "staging_trans_gadai")
-    assert row_counts(db) == before
+    assert db.execute("SELECT count(*) FROM bronze_promas.staging_trans_gadai").fetchone() == (20,)
+    assert row_counts(db) == (before[0] + 1, before[1])
+    assert not relation_exists(db, partition_name(DAY))
+    assert db.execute(
+        """
+        SELECT b.status, b.row_count, b.error_message IS NOT NULL
+        FROM etl_monitoring.batch_runs b JOIN etl_monitoring.monitoring m ON b.monitoring_id = m.id
+        WHERE m.batch_id IN (SELECT batch_id FROM bronze_promas.staging_trans_gadai)
+        ORDER BY b.batch_number
+        """
+    ).fetchall() == [("SUCCESS", 20, False), ("FAILED", 0, True)]
 
 
 def test_missing_parent_fails_at_attach(db, monkeypatch):
@@ -228,6 +254,78 @@ def test_missing_parent_fails_at_attach(db, monkeypatch):
     monkeypatch.setattr(service, "insert_details", insert_orphan)
     with pytest.raises(ForeignKeyViolation):
         service.transfer(source_cursor(make_rows(2)), db, DAY)
-    assert not relation_exists(db, "staging_trans_gadai")
+    assert relation_exists(db, "staging_trans_gadai")
     assert not relation_exists(db, partition_name(DAY))
-    assert row_counts(db) == before
+    assert row_counts(db) == (before[0] + 1, before[1])
+
+
+@pytest.mark.parametrize("number,rows,status", [(0, 1, "SUCCESS"), (1, -1, "FAILED"), (1, 0, "OTHER")])
+def test_batch_checks(db, number, rows, status):
+    monitoring_id, _ = insert_monitoring(db, 0, None)
+    with pytest.raises(CheckViolation):
+        db.execute(
+            """INSERT INTO etl_monitoring.batch_runs (monitoring_id, batch_number, row_count, status)
+               VALUES (%s, %s, %s, %s)""",
+            (monitoring_id, number, rows, status),
+        )
+
+
+def test_batch_keys(db):
+    with pytest.raises(ForeignKeyViolation):
+        batch_runs.start_batch(db, -1, 1)
+    monitoring_id, _ = insert_monitoring(db, 0, None)
+    batch_runs.start_batch(db, monitoring_id, 1)
+    with pytest.raises(UniqueViolation):
+        batch_runs.start_batch(db, monitoring_id, 1)
+
+
+def test_extract_failure(db, monkeypatch):
+    source = source_cursor(make_rows(7))
+    observed = []
+    run_ids = []
+
+    def start(connection, monitoring_id, number):
+        run_id = batch_runs.start_batch(connection, monitoring_id, number)
+        run_ids.append(run_id)
+        return run_id
+
+    monkeypatch.setattr(service, "start_batch", start)
+
+    def fail(size):
+        observed.append(db.execute(
+            "SELECT id, status, row_count FROM etl_monitoring.batch_runs WHERE id = %s",
+            (run_ids[0],),
+        ).fetchone())
+        raise RuntimeError("extract gagal")
+
+    source.fetchmany.side_effect = fail
+    with pytest.raises(RuntimeError, match="extract gagal"):
+        service.transfer(source, db, DAY)
+    run_id, status, rows = observed[0]
+    assert (status, rows) == ("RUNNING", 0)
+    result = db.execute(
+        """SELECT status, row_count, error_message, duration_seconds, memory_mb
+           FROM etl_monitoring.batch_runs WHERE id = %s""", (run_id,)
+    ).fetchone()
+    assert result[:2] == ("FAILED", 0)
+    assert "extract gagal" in result[2]
+    assert result[3] >= 0 and result[4] > 0
+
+
+def test_retry_status_without_copy(db, monkeypatch):
+    finish = batch_runs.finish_batch
+    calls = []
+
+    def fail_once(connection, run_id, metrics):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise UniqueViolation("update gagal")
+        finish(connection, run_id, metrics)
+
+    monkeypatch.setattr(batch_runs, "finish_batch", fail_once)
+    copy = Mock(wraps=insert_details)
+    monkeypatch.setattr(service, "insert_details", copy)
+    _, matches = service.transfer(source_cursor(make_rows(7)), db, DAY)
+    assert matches
+    assert len(calls) == 2 and calls[0] == calls[1]
+    copy.assert_called_once()

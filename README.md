@@ -76,12 +76,15 @@ Jalankan [sql/schema.sql](sql/schema.sql) di `datamart_dev` untuk menyiapkan tab
 python staging.py --as-of-date 2026-12-24
 ```
 
-Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQL. Perintah ini membuat baris monitoring sendiri. Setiap batch berisi 1–20 baris dan menggunakan UUID monitoring yang sama. Terminal menampilkan jumlah baris, RAM proses Python setelah fetch dan insert (RSS dalam MiB), serta durasi dari awal fetch sampai pengukuran RAM kedua.
+Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQL. Setiap transfer membuat satu baris monitoring. Semua batch memakai UUID yang sama untuk data staging dan `monitoring.id` sebagai `monitoring_id` di `etl_monitoring.batch_runs`.
+
+Setiap batch berisi 1–20 baris. Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
 
 Setelah batch terakhir, proses membandingkan `COUNT(noSbg)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
 
 - Jika cocok, staging menjadi partisi `bronze_promas.trans_gadai_YYYYMMDD`. Sumber kosong menghasilkan partisi kosong tanpa pengukuran batch.
 - Jika berbeda, perintah mengembalikan kode keluar 1 dan menyimpan `bronze_promas.staging_trans_gadai` untuk diperiksa bersama baris monitoring berdasarkan UUID yang ditampilkan.
-- Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti. Kesalahan database membatalkan transaksi transfer.
+- Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti.
+- Jika pembacaan atau COPY gagal, batch tersebut tercatat `FAILED` dengan pesan kesalahan dan 0 baris. Batch sebelumnya tetap tersimpan di staging. Periksa hasilnya sebelum menjalankan ulang transfer.
 
-Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes membatalkan perubahan data dan partisi melalui rollback.
+Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
