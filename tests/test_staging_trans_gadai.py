@@ -94,12 +94,25 @@ def validation_row(db, batch_id):
 
 
 @pytest.mark.parametrize("size,sizes", [(0, []), (7, [7]), (20, [20]), (45, [20, 20, 5])])
-def test_transfer(db, size, sizes):
+def test_transfer(db, size, sizes, caplog):
     rows = make_rows(size)
     source = source_cursor(rows)
     metrics = []
     batch_id, matches = service.transfer(source, db, DAY, metrics.append)
     assert matches
+    logs = caplog.messages
+    assert sum("SELECT detail mulai" in line for line in logs) == int(size > 0)
+    assert sum("SAVEPOINT selesai" in line for line in logs) == len(sizes)
+    assert not any("COMMIT berhasil" in line for line in logs)
+    progress = [line for line in logs if "RAM " in line]
+    if size == 45:
+        assert len(progress) == 3
+        for line, expected in zip(progress, ("20/45 baris | 44,44%", "40/45 baris | 88,89%",
+                                             "45/45 baris | 100,00%")):
+            assert expected in line
+    if not size:
+        assert "0 baris, tidak ada batch" in logs
+        assert not progress
     assert [m.row_count for m in metrics] == sizes
     assert all(m.duration_seconds >= 0 and m.memory_mb > 0 for m in metrics)
     assert source.execute.call_count == (2 if size else 1)
@@ -226,13 +239,17 @@ def test_no_monitoring_row(db):
         validate_staging(db, uuid4())
 
 
-def test_second_batch_failure(db):
+def test_second_batch_failure(db, caplog):
     before = row_counts(db)
     rows = make_rows(20)
     metrics = []
     with pytest.raises(UniqueViolation):
         service.transfer(source_cursor(rows + [make_rows(21)[20], rows[0]]), db, DAY, metrics.append)
     assert [m.row_count for m in metrics] == [20]
+    assert any(record.levelname == "ERROR" and "Batch 2/2 | COPY PostgreSQL gagal" in record.message
+               and "UniqueViolation" in record.message for record in caplog.records)
+    assert len([line for line in caplog.messages if "RAM " in line]) == 1
+    assert "20/22 baris" in caplog.text
     assert db.execute("SELECT count(*) FROM bronze_promas.staging_trans_gadai").fetchone() == (20,)
     assert row_counts(db) == (before[0] + 1, before[1])
     assert not relation_exists(db, partition_name(DAY))
@@ -329,3 +346,34 @@ def test_retry_status_without_copy(db, monkeypatch):
     assert matches
     assert len(calls) == 2 and calls[0] == calls[1]
     copy.assert_called_once()
+
+
+def test_custom_batch_size(monkeypatch, caplog):
+    from etl.staging import progress
+
+    clock = iter(range(100))
+    monkeypatch.setattr(progress, "perf_counter", lambda: next(clock))
+    source = source_cursor(make_rows(7))
+    source.fetchmany.side_effect = [make_rows(3), make_rows(3), make_rows(1)]
+    start = Mock()
+    monkeypatch.setattr(service, "start_batch", start)
+    for name in ("create_staging", "insert_details", "mark_loaded", "attach_partition"):
+        monkeypatch.setattr(service, name, Mock())
+    monkeypatch.setattr(service, "insert_monitoring", Mock(return_value=(1, uuid4())))
+    monkeypatch.setattr(service, "validate_staging", Mock(return_value=True))
+    metrics = []
+    service.transfer(source, MagicMock(), DAY, metrics.append, batch_size=3)
+    assert [item.row_count for item in metrics] == [3, 3, 1]
+    assert [c.args[0] for c in source.fetchmany.call_args_list] == [3, 3, 3]
+    assert [c.args[2] for c in start.call_args_list] == [1, 2, 3]
+
+    logs = caplog.messages
+    assert logs.index("MySQL | COUNT dan SUM mulai") < logs.index(
+        "MySQL | COUNT dan SUM selesai dalam 1,000 detik"
+    ) < logs.index("Batch 1/3 | SELECT detail mulai") < logs.index(
+        "Batch 1/3 | Extract MySQL mulai"
+    )
+    assert "Batch 1/3 | COMMIT berhasil dalam 1,000 detik" in logs
+    assert "Akumulasi Extract MySQL | 3,000 detik" in logs
+    assert "Akumulasi SELECT detail | 1,000 detik" in logs
+    assert "Tahap terlama | batch_runs RUNNING | 3,000 detik" in logs
