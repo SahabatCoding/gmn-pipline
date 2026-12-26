@@ -32,15 +32,16 @@ def create_staging(db, day):
 
 
 def insert_details(cursor, batch_id, day, rows):
-    cursor.executemany(
+    with cursor.copy(
         """
-        INSERT INTO bronze_promas.staging_trans_gadai (
+        COPY bronze_promas.staging_trans_gadai (
             batch_id, as_of_date, "idGadai", "noSbg",
             "nilaiPinjaman", "biayaAdmin", "tglJatuhTempo"
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        [(batch_id, day, *row) for row in rows],
-    )
+        ) FROM STDIN
+        """
+    ) as copy:
+        for row in rows:
+            copy.write_row((batch_id, day, *row))
 
 
 def validate_staging(db, batch_id):

@@ -5,6 +5,7 @@ import psutil
 
 from etl.monitoring.destination import insert_monitoring
 from etl.monitoring.source import read_aggregates
+from etl.staging.batch_runs import finish_batch, mark_loaded, start_batch
 from etl.staging.destination import (
     attach_partition,
     create_staging,
@@ -16,40 +17,53 @@ from etl.staging.destination import (
 @dataclass(frozen=True)
 class BatchMetrics:
     row_count: int
-    extract_mib: float
-    load_mib: float
+    memory_mb: float
     duration_seconds: float
 
 
-def load_batches(source, db, batch_id, day):
+def measure(process, start, row_count):
+    duration = perf_counter() - start
+    memory = process.memory_info().rss / (1024 ** 2)
+    return BatchMetrics(row_count, memory, duration)
+
+
+def load_batches(source, db, monitoring_id, batch_id, day, row_count):
     process = psutil.Process()
-    source.execute(
-        """
-        SELECT idGadai, noSbg, nilaiPinjaman, biayaAdmin, tglJatuhTempo
-        FROM trans_gadai
-        """
-    )
-    with db.cursor() as destination:
-        while True:
-            start = perf_counter()
+    for offset in range(0, row_count, 20):
+        run_id = start_batch(db, monitoring_id, offset // 20 + 1)
+        start = perf_counter()
+        try:
+            if offset == 0:
+                source.execute(
+                    """
+                    SELECT idGadai, noSbg, nilaiPinjaman, biayaAdmin, tglJatuhTempo
+                    FROM trans_gadai
+                    """
+                )
             rows = source.fetchmany(20)
-            if not rows:
-                return
-            extract_mib = process.memory_info().rss / (1024 ** 2)
-            insert_details(destination, batch_id, day, rows)
-            load_mib = process.memory_info().rss / (1024 ** 2)
-            duration = perf_counter() - start
-            yield BatchMetrics(len(rows), extract_mib, load_mib, duration)
+            if len(rows) != min(20, row_count - offset):
+                raise RuntimeError("Jumlah baris yang dibaca berbeda dari snapshot MySQL.")
+            with db.transaction(), db.cursor() as destination:
+                insert_details(destination, batch_id, day, rows)
+        except Exception as error:
+            metrics = measure(process, start, 0)
+            finish_batch(db, run_id, metrics, f"{type(error).__name__}: {error}")
+            raise
+
+        metrics = measure(process, start, len(rows))
+        mark_loaded(db, run_id, metrics, batch_id, day, rows)
+        yield metrics
 
 
 def transfer(source, db, day, on_batch=None):
-    count, total = read_aggregates(source)
+    count, total, row_count = read_aggregates(source)
     with db.transaction():
-        _, batch_id = insert_monitoring(db, count, total)
+        monitoring_id, batch_id = insert_monitoring(db, count, total)
         create_staging(db, day)
-        for metrics in load_batches(source, db, batch_id, day):
-            if on_batch is not None:
-                on_batch(metrics)
+    for metrics in load_batches(source, db, monitoring_id, batch_id, day, row_count):
+        if on_batch is not None:
+            on_batch(metrics)
+    with db.transaction():
         matches = validate_staging(db, batch_id)
         if matches:
             attach_partition(db, day)
