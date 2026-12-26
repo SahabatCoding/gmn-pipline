@@ -78,7 +78,9 @@ python staging.py --as-of-date 2026-12-24
 
 Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQL. Setiap transfer membuat satu baris monitoring. Semua batch memakai UUID yang sama untuk data staging dan `monitoring.id` sebagai `monitoring_id` di `etl_monitoring.batch_runs`.
 
-Setiap batch berisi 1–20 baris. Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
+Atur jumlah maksimum baris per batch di `.env`, misalnya `BATCH_SIZE=1000`. Nilainya harus berupa bilangan bulat positif. Jika pengaturan ini tidak ada, transfer memakai 20 baris per batch. Perubahan berlaku saat perintah berikutnya dijalankan. Batch terakhir dapat berisi lebih sedikit baris.
+
+Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
 
 Setelah batch terakhir, proses membandingkan `COUNT(noSbg)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
 
