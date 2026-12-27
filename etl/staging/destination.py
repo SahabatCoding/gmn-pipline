@@ -48,7 +48,7 @@ def validate_staging(db, batch_id):
     result = db.execute(
         """
         WITH totals AS (
-            SELECT COUNT("noSbg") AS n, SUM("nilaiPinjaman")::numeric AS total
+            SELECT COUNT(*) AS n, SUM("nilaiPinjaman")::numeric AS total
             FROM bronze_promas.staging_trans_gadai
         )
         UPDATE etl_monitoring.monitoring AS m

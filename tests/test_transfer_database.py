@@ -34,7 +34,7 @@ def partition_result(db, partition, batch_id):
             SELECT 1 FROM pg_inherits
             WHERE inhparent = 'bronze_promas.trans_gadai'::regclass
               AND inhrelid = to_regclass(%s)
-        ), COUNT(*), COUNT("noSbg"), SUM("nilaiPinjaman")::numeric
+        ), COUNT(*), SUM("nilaiPinjaman")::numeric
         FROM bronze_promas.trans_gadai
         WHERE batch_id = %s AND tableoid = to_regclass(%s)
         """,
@@ -69,7 +69,7 @@ def write_report(start, day, row, batches, partition, attached, rows):
         "| Metrik | MySQL | PostgreSQL | Selisih sumber − tujuan |",
         "| --- | ---: | ---: | ---: |",
     ]
-    for key, label in (("count", "COUNT(noSbg)"), ("sum", "SUM(nilaiPinjaman)")):
+    for key, label in (("count", "COUNT(*)"), ("sum", "SUM(nilaiPinjaman)")):
         lines.append(
             f"| {label} | {display(row['source_' + key])} | "
             f"{display(row['destination_' + key])} | {display(row[key + '_difference'])} |"
@@ -140,7 +140,7 @@ def test_transfer_database():
                         (row["id"],),
                     )
                     batches = cursor.fetchall()
-                attached, rows, count, total = partition_result(db, partition, batch_id)
+                attached, rows, total = partition_result(db, partition, batch_id)
             with stage(logger, "Penulisan laporan"):
                 path = write_report(start, day, row, batches, partition, attached, rows)
         finally:
@@ -169,7 +169,7 @@ def test_transfer_database():
                 and 1 <= batch["row_count"] <= batch_size
                 for number, batch in enumerate(batches, 1)
             )
-            and count == row["source_count"] == row["destination_count"]
+            and rows == row["source_count"] == row["destination_count"]
             and total == row["source_sum"] == row["destination_sum"]
             and cleaned
         )

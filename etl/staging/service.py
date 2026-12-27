@@ -99,10 +99,10 @@ def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE):
     start = perf_counter()
     try:
         with timed("MySQL | COUNT dan SUM"):
-            count, total, row_count = read_aggregates(source)
+            row_count, total = read_aggregates(source)
         with db.transaction():
             with timed("Pembuatan monitoring"):
-                monitoring_id, batch_id = insert_monitoring(db, count, total)
+                monitoring_id, batch_id = insert_monitoring(db, row_count, total)
             with timed("Penyiapan staging"):
                 create_staging(db, day)
         for metrics in load_batches(source, db, monitoring_id, batch_id, day, row_count,

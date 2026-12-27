@@ -66,7 +66,7 @@ Atur `MYSQL_DATABASE` di `.env` ke database yang berisi tabel `trans_gadai` dan 
 
 Jalankan `python -m pytest -v` dengan kedua server aktif. Tes integrasi membaca agregat dari MySQL, memeriksa hasil insert di PostgreSQL, lalu menjalankan `ROLLBACK` dan memastikan ID uji sudah tidak ditemukan. Nomor urut ID dapat melompat setelah pengujian.
 
-Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kolom `source_count` berisi `COUNT(noSbg)` dan `source_sum` berisi `SUM(nilaiPinjaman)`. Status awalnya `PENDING`.
+Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kolom `source_count` berisi `COUNT(*)` dan `source_sum` berisi `SUM(nilaiPinjaman)`. Status awalnya `PENDING`.
 
 ## Transfer harian ke partisi PostgreSQL
 
@@ -82,7 +82,7 @@ Atur jumlah maksimum baris per batch di `.env`, misalnya `BATCH_SIZE=1000`. Nila
 
 Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
 
-Setelah batch terakhir, proses membandingkan `COUNT(noSbg)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
+Setelah batch terakhir, proses membandingkan `COUNT(*)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
 
 - Jika cocok, staging menjadi partisi `bronze_promas.trans_gadai_YYYYMMDD`. Sumber kosong menghasilkan partisi kosong tanpa pengukuran batch.
 - Jika berbeda, perintah mengembalikan kode keluar 1 dan menyimpan `bronze_promas.staging_trans_gadai` untuk diperiksa bersama baris monitoring berdasarkan UUID yang ditampilkan.

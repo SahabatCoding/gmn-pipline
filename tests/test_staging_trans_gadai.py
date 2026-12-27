@@ -29,11 +29,7 @@ def make_rows(size):
 def source_cursor(rows):
     cursor = Mock()
     amounts = [row[2] for row in rows if row[2] is not None]
-    cursor.fetchone.return_value = (
-        sum(row[1] is not None for row in rows),
-        sum(amounts) if amounts else None,
-        len(rows),
-    )
+    cursor.fetchone.return_value = (len(rows), sum(amounts) if amounts else None)
     cursor.fetchmany.side_effect = [rows[i:i + 20] for i in range(0, len(rows), 20)] + [[]]
     return cursor
 
@@ -118,7 +114,8 @@ def test_transfer(db, size, sizes, caplog):
     assert source.execute.call_count == (2 if size else 1)
     assert source.fetchmany.call_count == len(sizes)
     assert all(call.args == (20,) for call in source.fetchmany.call_args_list)
-    count, total, _ = source.fetchone.return_value
+    count, total = source.fetchone.return_value
+    assert count == size
     runs = db.execute(
         """
         SELECT batch_number, row_count, b.status, error_message, duration_seconds, memory_mb
@@ -146,18 +143,28 @@ def test_transfer(db, size, sizes, caplog):
     assert actual == [(DAY, *row) for row in rows]
 
 
+def test_missing_null_nosbg_row_prevents_attach(db, monkeypatch):
+    def skip_first_row(cursor, batch_id, day, rows):
+        insert_details(cursor, batch_id, day, rows[1:])
+
+    monkeypatch.setattr(service, "insert_details", skip_first_row)
+    batch_id, matches = service.transfer(source_cursor(make_rows(2)), db, DAY)
+    assert not matches
+    assert validation_row(db, batch_id) == (1, 1.25, 1, 0)
+    assert not relation_exists(db, partition_name(DAY))
+
+
 @pytest.mark.parametrize(
     "source_total,rows,expected",
     [
-        ((2, 1.25), make_rows(2), (1, 1.25, 1, 0)),
-        ((1, 3.25), make_rows(2), (1, 1.25, 0, 2)),
-        ((1, None), make_rows(2), (1, 1.25, 0, None)),
-        ((0, 5), make_rows(1), (0, None, 0, None)),
+        (3.25, make_rows(2), (2, 1.25, 0, 2)),
+        (None, make_rows(2), (2, 1.25, 0, None)),
+        (5, make_rows(1), (1, None, 0, None)),
     ],
 )
 def test_mismatch_keeps_staging(db, source_total, rows, expected):
     source = source_cursor(rows)
-    source.fetchone.return_value = (*source_total, len(rows))
+    source.fetchone.return_value = (len(rows), source_total)
     batch_id, matches = service.transfer(source, db, DAY)
     assert not matches
     assert validation_row(db, batch_id) == expected
