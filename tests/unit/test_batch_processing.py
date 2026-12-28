@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
+import pytest
 from mysql.connector.errors import OperationalError
 
 from etl.monitoring import metrics as batch_metrics
@@ -40,13 +41,14 @@ def test_measurement_order(monkeypatch):
     monkeypatch.setattr(pipeline.psutil, "Process", lambda: SimpleNamespace(memory_info=memory))
     monkeypatch.setattr(pipeline, "insert_details", lambda *args: events.append("insert"))
     monkeypatch.setattr(pipeline, "start_batch", lambda *args: events.append("running"))
-    monkeypatch.setattr(pipeline, "mark_loaded", lambda *args: events.append("success"))
+    monkeypatch.setattr(pipeline, "mark_success", lambda *args: events.append("success"))
+    monkeypatch.setattr(pipeline, "save_final_metrics", lambda *args: events.append("metrics"))
     metrics = list(pipeline.load_batches(source, MagicMock(), Run(1, uuid4()), DAY, 21))
     assert metrics == [
         batch_metrics.BatchMetrics(20, 35, 3, 2, 1, 1, 31, 33),
         batch_metrics.BatchMetrics(1, 37, 2, 1, 1, 1, 32, 34),
     ]
-    end = ["fetch", "rss", "insert", "rss", "time", "rss", "success"]
+    end = ["fetch", "rss", "insert", "rss", "success", "time", "rss", "metrics"]
     assert events == ["running", "time", "select"] + end + ["running", "time"] + end
 
 
@@ -58,7 +60,7 @@ def test_custom_batch_size(monkeypatch, caplog):
     source.fetchmany.side_effect = [make_rows(3), make_rows(3), make_rows(1)]
     start = Mock()
     monkeypatch.setattr(pipeline, "start_batch", start)
-    for name in ("create_staging", "insert_details", "mark_loaded", "attach_partition"):
+    for name in ("create_staging", "insert_details", "mark_success", "save_final_metrics", "attach_partition"):
         monkeypatch.setattr(pipeline, name, Mock())
     monkeypatch.setattr(pipeline, "monitor_run", Mock(return_value=nullcontext(Run(1, uuid4()))))
     monkeypatch.setattr(pipeline, "validate_staging", Mock(return_value=True))
@@ -87,3 +89,24 @@ def test_safe_mysql_error():
     assert "2013" in message and "HY000" in message
     assert "Koneksi MySQL terputus" in message
     assert "secret" not in message
+
+
+def test_unknown_commit_never_forces_batch_status(monkeypatch, caplog):
+    db = MagicMock()
+    db.closed = False
+    commit = MagicMock()
+    commit.__exit__.side_effect = ConnectionError("COMMIT tidak terkonfirmasi")
+    db.transaction.return_value = commit
+    for name in ("start_batch", "batch_stage", "mark_success", "insert_details",
+                 "mark_failed", "save_final_metrics"):
+        monkeypatch.setattr(pipeline, name, Mock())
+    run = Mock()
+    with pytest.raises(ConnectionError):
+        list(pipeline.load_batches(source_cursor(make_rows(1)), db, run, DAY, 1))
+    assert run.batch_outcome_unknown is True
+    pipeline.insert_details.assert_called_once()
+    pipeline.mark_success.assert_called_once()
+    pipeline.mark_failed.assert_not_called()
+    pipeline.save_final_metrics.assert_not_called()
+    assert "belum terkonfirmasi" in caplog.text
+    assert "100,00%" not in caplog.text

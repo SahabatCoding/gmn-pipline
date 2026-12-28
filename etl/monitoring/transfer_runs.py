@@ -49,6 +49,7 @@ class Run:
     validation: str | None = None
     partition: str | None = None
     error: str | None = None
+    batch_outcome_unknown: bool = False
 
     def set_stage(self, db, stage):
         self.stage = stage
@@ -105,7 +106,7 @@ def monitor_run(db, *, day=None, batch_size=None, batch_id=None):
             run.validation = "FAILED"
         elif run.stage == "ATTACH_PARTITION":
             run.partition = "FAILED"
-        if not db.closed:
+        if not db.closed and not run.batch_outcome_unknown:
             try:
                 run.finish(db, perf_counter() - start)
             except Exception as recording_error:

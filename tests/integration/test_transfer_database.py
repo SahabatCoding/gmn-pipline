@@ -2,6 +2,7 @@ import logging
 from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from psycopg.rows import dict_row
 
@@ -11,7 +12,9 @@ from etl.extract.snapshot import open_snapshot
 from etl.load.partition import partition_name
 from etl.monitoring.progress import stage
 from etl.monitoring.transfer_runs import safe_error
+from etl.pipelines import transfer as pipeline
 from etl.pipelines.transfer import transfer_session
+from tests.helpers import batch_balance
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +55,7 @@ def display(value):
     return str(value).replace("|", r"\|").replace("\n", "<br>")
 
 
-def write_report(start, day, row, batches, partition, attached, rows, source_name):
+def write_report(start, day, row, batches, partition, attached, rows, source_name, balance):
     directory = Path(__file__).resolve().parents[2] / "report"
     directory.mkdir(exist_ok=True)
     path = directory / f"{start:%Y%m%d_%H%M%S_%f}_transfer_trans_gadai.md"
@@ -92,6 +95,17 @@ def write_report(start, day, row, batches, partition, attached, rows, source_nam
         "",
     ])
     lines.extend(batch_summary(row, batches))
+    lines.extend(["", "### Konsistensi batch sebelum pemasangan partisi", ""])
+    if balance is None:
+        lines.append("Staging untuk transfer ini belum tersedia.")
+    else:
+        staged, successful = balance
+        lines.extend([
+            "| COUNT staging | SUM baris SUCCESS | Selisih | Hasil |",
+            "| ---: | ---: | ---: | --- |",
+            f"| {staged} | {successful} | {staged - successful} | "
+            f"{'PASS' if staged == successful else 'FAIL'} |",
+        ])
     if batches:
         lines.extend(["", "| " + " | ".join(batches[0]) + " |",
                       "| " + " | ".join(["---"] * len(batches[0])) + " |"])
@@ -176,6 +190,14 @@ def exercise_transfer(db, run, settings, batch_size, start):
     batch_id = uuid4()
     failure = None
     matches = False
+    balance = None
+    finalize = pipeline.finalize
+
+    def check_before_finalize(connection, transfer_run, date, timed):
+        nonlocal balance
+        balance = batch_balance(connection, batch_id)
+        return finalize(connection, transfer_run, date, timed)
+
     try:
         try:
             preparation = "Koneksi MySQL"
@@ -183,7 +205,8 @@ def exercise_transfer(db, run, settings, batch_size, start):
                 preparation = "Snapshot MySQL"
                 source = open_snapshot(mysql)
                 preparation = "Pembuatan monitoring"
-                _, matches = run(source, day, batch_size=batch_size, batch_id=batch_id)
+                with patch.object(pipeline, "finalize", check_before_finalize):
+                    _, matches = run(source, day, batch_size=batch_size, batch_id=batch_id)
         except Exception as error:
             # Ambil bukti sebelum rollback, lalu teruskan kesalahan asli setelah laporan ditutup.
             failure = error
@@ -207,10 +230,12 @@ def exercise_transfer(db, run, settings, batch_size, start):
                     (row["id"],),
                 )
                 batches = cursor.fetchall()
+            if balance is None and batches:
+                balance = batch_balance(db, batch_id)
             attached, rows, total = partition_result(db, partition, batch_id)
         with stage(logger, "Penulisan laporan"):
             path = write_report(start, day, row, batches, partition, attached, rows,
-                                settings["MYSQL_DATABASE"])
+                                settings["MYSQL_DATABASE"], balance)
     finally:
         with stage(logger, "Rollback"):
             db.rollback()
@@ -234,12 +259,13 @@ def exercise_transfer(db, run, settings, batch_size, start):
         and row["status"] == row["validation_status"] == row["partition_status"] == "SUCCESS"
         and row["current_stage"] == "COMPLETED" and row["finished_at"] >= row["started_at"]
         and row["total_batches"] == len(batches) and row["batch_size"] == batch_size
+        and balance == (rows, rows)
         and rows == sum(batch["row_count"] for batch in batches)
         and all(
             batch["monitoring_id"] == row["id"] and batch["batch_number"] == number
             and batch["status"] == "SUCCESS" and batch["error_message"] is None
             and batch["current_stage"] == "COMPLETED"
-            and batch["finished_at"] >= batch["started_at"]
+            and (batch["finished_at"] is None or batch["finished_at"] >= batch["started_at"])
             and 1 <= batch["row_count"] <= batch_size
             for number, batch in enumerate(batches, 1)
         )

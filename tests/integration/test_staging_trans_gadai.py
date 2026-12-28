@@ -305,23 +305,18 @@ def test_extract_failure(db, monkeypatch):
     assert result[3] >= 0 and result[4] > 0
 
 
-def test_retry_status_without_copy(db, monkeypatch):
-    finish = batch_runs.finish_batch
-    calls = []
-
-    def fail_once(connection, run_id, metrics):
-        calls.append(run_id)
-        if len(calls) == 1:
-            raise UniqueViolation("update gagal")
-        finish(connection, run_id, metrics)
-
-    monkeypatch.setattr(batch_runs, "finish_batch", fail_once)
+def test_status_failure_rolls_back_copy(db, monkeypatch):
+    failure = Mock(side_effect=UniqueViolation("update gagal"))
+    monkeypatch.setattr(pipeline, "mark_success", failure)
     copy = Mock(wraps=insert_details)
     monkeypatch.setattr(pipeline, "insert_details", copy)
-    _, matches = pipeline.transfer(source_cursor(make_rows(7)), db, DAY)
-    assert matches
-    assert len(calls) == 2 and calls[0] == calls[1]
+    with pytest.raises(UniqueViolation):
+        pipeline.transfer(source_cursor(make_rows(7)), db, DAY)
+    failure.assert_called_once()
     copy.assert_called_once()
+    assert db.execute("SELECT COUNT(*) FROM bronze_promas.staging_trans_gadai").fetchone() == (0,)
+    assert_failed(db, "TRANSACTION")
+
 
 def assert_failed(db, stage, validation=None, partition=None):
     assert db.execute("""

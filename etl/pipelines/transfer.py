@@ -6,6 +6,8 @@ from functools import partial
 from time import perf_counter
 
 import psutil
+from psycopg import IntegrityError
+from psycopg.errors import DeadlockDetected, SerializationFailure
 from psycopg.pq import TransactionStatus
 
 from etl.core.advisory_lock import advisory_lock
@@ -15,8 +17,10 @@ from etl.extract.reader import read_batch, select_details
 from etl.load.copy import insert_details
 from etl.load.partition import attach_partition
 from etl.load.staging import create_staging
-from etl.monitoring.batch_runs import batch_stage, finish_batch, mark_loaded, start_batch
-from etl.monitoring.metrics import measure, rss
+from etl.monitoring.batch_runs import (
+    batch_stage, mark_failed, mark_success, save_final_metrics, start_batch,
+)
+from etl.monitoring.metrics import batch_metrics, complete_metrics, rss
 from etl.monitoring.progress import number, seconds, stage, summarize
 from etl.monitoring.transfer_runs import monitor_run, safe_error
 from etl.validation.aggregates import validate_staging
@@ -47,6 +51,8 @@ def load_batches(source, db, run, day, row_count,
         with timed("batch_runs RUNNING"):
             run.set_stage(db, "EXTRACT")
             run_id = start_batch(db, run.id, index)
+        initial_state = db.info.transaction_status
+        closing = False
         start = perf_counter()
         try:
             # Batch berikutnya melanjutkan cursor yang sama agar pembacaan tidak kembali ke awal.
@@ -57,7 +63,7 @@ def load_batches(source, db, run, day, row_count,
                 rows = read_batch(source, batch_size, row_count - offset)
             extract_memory = rss(process)
             batch_stage(db, run, run_id, "LOAD")
-            nested = db.info.transaction_status == TransactionStatus.INTRANS
+            nested = initial_state == TransactionStatus.INTRANS
             # Ukur waktu COPY terpisah dari COMMIT atau pelepasan savepoint saat pengujian.
             with ExitStack() as stack:
                 with timed("COPY PostgreSQL"):
@@ -66,28 +72,47 @@ def load_batches(source, db, run, day, row_count,
                         insert_details(destination, run.batch_id, day, rows)
                 load_memory = rss(process)
                 batch_stage(db, run, run_id, "TRANSACTION")
+                metrics = batch_metrics(len(rows), timings, extract_memory, load_memory)
+                with timed("UPDATE batch_runs SUCCESS"):
+                    mark_success(db, run_id, metrics)
                 with timed("SAVEPOINT" if nested else "COMMIT",
                            result="selesai" if nested else "berhasil"):
+                    closing = True
                     stack.close()
-            metrics = measure(process, start, len(rows), timings, extract_memory, load_memory)
-            with timed("batch_runs SUCCESS"):
-                mark_loaded(db, run_id, metrics, run.batch_id, day, rows)
         except BaseException as error:
-            # Kegagalan menghentikan transfer. Batch yang sudah di-commit tetap ada di staging.
-            metrics = measure(process, start, 0, timings, extract_memory, load_memory)
-            if not db.closed:
-                try:
-                    with timed("batch_runs FAILED"):
-                        finish_batch(db, run_id, metrics, safe_error(error), run.stage)
-                except Exception as recording_error:
-                    error.add_note(f"Gagal memperbarui batch ({safe_error(recording_error)})")
+            # Koneksi putus saat COMMIT tidak membuktikan bahwa PostgreSQL membatalkan batch.
+            rejected = isinstance(error, (IntegrityError, SerializationFailure, DeadlockDetected))
+            if (db.closed or db.info.transaction_status != initial_state
+                    or (closing and not rejected)):
+                run.batch_outcome_unknown = True
+                logger.error("%s | Hasil transaksi belum terkonfirmasi, status batch tidak diubah", batch)
+                raise
+            try:
+                metrics = batch_metrics(0, timings, extract_memory, load_memory)
+                metrics = complete_metrics(metrics, process, start, timings)
+                with timed("batch_runs FAILED"):
+                    mark_failed(db, run_id, metrics, safe_error(error), run.stage)
+            except Exception as recording_error:
+                error.add_note(f"Gagal memperbarui batch ({safe_error(recording_error)})")
             raise
+
+        # COPY dan SUCCESS sudah selesai. Jangan masuk lagi ke jalur FAILED.
+        try:
+            metrics = complete_metrics(metrics, process, start, timings)
+            save_final_metrics(db, run_id, metrics)
+        except Exception as error:
+            logger.warning("%s | Metrik akhir tidak lengkap (%s), status tetap SUCCESS",
+                           batch, safe_error(error))
+            if db.closed or db.info.transaction_status != initial_state:
+                raise
 
         loaded = offset + metrics.row_count
         percent = f"{loaded * 100 / row_count:.2f}".replace(".", ",")
-        logger.info("%s | %s baris | %s/%s baris | %s%% | RAM %.2f MiB | %s",
+        memory = f"{metrics.memory_mb:.2f} MiB" if metrics.memory_mb is not None else "N/A"
+        duration = seconds(metrics.duration_seconds) if metrics.duration_seconds is not None else "N/A"
+        logger.info("%s | %s baris | %s/%s baris | %s%% | RAM %s | %s",
                     batch, number(metrics.row_count), number(loaded), number(row_count),
-                    percent, metrics.memory_mb, seconds(metrics.duration_seconds))
+                    percent, memory, duration)
         yield metrics
 
 
