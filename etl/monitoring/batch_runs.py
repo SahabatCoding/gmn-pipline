@@ -1,7 +1,10 @@
+"""Catat status setiap batch secara terpisah dari transaksi penulisan data."""
+
 from psycopg import Error
 
 
 def start_batch(db, monitoring_id, number):
+    """Buat catatan RUNNING dan kembalikan ID yang dipakai saat batch selesai."""
     with db.transaction():
         return db.execute(
             """
@@ -13,6 +16,7 @@ def start_batch(db, monitoring_id, number):
 
 
 def finish_batch(db, run_id, metrics, error=None):
+    """Simpan metrik dan ubah tepat satu batch RUNNING menjadi SUCCESS atau FAILED."""
     with db.transaction():
         result = db.execute(
             """
@@ -32,13 +36,19 @@ def finish_batch(db, run_id, metrics, error=None):
 
 
 def mark_loaded(db, run_id, metrics, batch_id, day, rows):
+    """Tandai batch berhasil setelah transaksi COPY selesai.
+
+    Jika pembaruan status bermasalah, periksa status dan keberadaan baris
+    sebelum mencoba lagi. Mengulang COPY dapat menggandakan data.
+    """
     try:
         finish_batch(db, run_id, metrics)
     except Error:
-        # COPY has already committed. Retry only the status update after checking the data.
+        # Jika koneksi sudah tertutup, status dan isi staging tidak bisa diperiksa.
         if db.closed:
             raise
         with db.transaction():
+            # FOR UPDATE mengunci catatan ini selama proses pemeriksaan dan pembaruan status.
             status = db.execute(
                 "SELECT status FROM etl_monitoring.batch_runs WHERE id = %s FOR UPDATE",
                 (run_id,),

@@ -1,10 +1,13 @@
+"""Uji akses MySQL dan PostgreSQL secara terpisah sebelum menjalankan ETL."""
+
 from contextlib import closing
 
-from etl.config import ConfigError, database_config, load_settings
-from etl.connections import connect_mysql, connect_postgres
+from etl.core.config import ConfigError, database_config, load_settings
+from etl.core.connections import connect_mysql, connect_postgres
 
 
 def check_database(settings, name, prefix, connect):
+    """Kembalikan True jika koneksi, SELECT 1, dan penutupan koneksi berhasil."""
     try:
         options = database_config(settings, prefix)
     except ConfigError as error:
@@ -22,7 +25,7 @@ def check_database(settings, name, prefix, connect):
                     return False
                 reason = "gagal menutup koneksi"
     except Exception:
-        # Keep driver details private and continue with the other database.
+        # Tampilkan tahap yang gagal tanpa membocorkan rincian koneksi dari driver.
         print(f"{name}: GAGAL - {reason}")
         return False
     print(f"{name}: OK")
@@ -30,6 +33,7 @@ def check_database(settings, name, prefix, connect):
 
 
 def main():
+    """Periksa kedua server meskipun server pertama gagal. Kode 0 berarti keduanya siap."""
     settings = load_settings()
     mysql_ok = check_database(settings, "MySQL", "MYSQL", connect_mysql)
     postgres_ok = check_database(settings, "PostgreSQL", "POSTGRES", connect_postgres)

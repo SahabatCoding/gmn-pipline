@@ -31,7 +31,7 @@ Variabel lingkungan sistem mengungguli nilai di `.env`, termasuk jika nilainya k
 
 ## Pengujian
 
-Jalankan `python -m pytest -q tests/test_config.py tests/test_connections.py` untuk menguji konfigurasi dan penanganan kegagalan tanpa server database.
+Jalankan `python -m pytest -q tests/unit/` untuk menguji konfigurasi, koneksi, dan pemrosesan batch tanpa server database.
 
 Jalankan `python check_connections.py` untuk memeriksa kedua server dengan batas waktu koneksi lima detik per server. Kode keluar 0 berarti keduanya berhasil.
 
@@ -89,4 +89,4 @@ Setelah batch terakhir, proses membandingkan `COUNT(*)` dan `SUM(nilaiPinjaman)`
 - Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti.
 - Jika pembacaan atau COPY gagal, batch tersebut tercatat `FAILED` dengan pesan kesalahan dan 0 baris. Batch sebelumnya tetap tersimpan di staging. Periksa hasilnya sebelum menjalankan ulang transfer.
 
-Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
+Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/integration/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.

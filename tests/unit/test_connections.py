@@ -4,8 +4,8 @@ import mysql.connector
 import pytest
 
 import check_connections
-from etl import connections
-from etl.config import database_config
+from etl.core import connections
+from etl.core.config import database_config
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", "fake-secret"])

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from etl.config import ConfigError, database_config, get_batch_size, load_settings
+from etl.core.config import ConfigError, database_config, get_batch_size, load_settings
 
 
 @pytest.mark.parametrize("prefix,port", [("MYSQL", 3306), ("POSTGRES", 5432)])
@@ -17,7 +17,7 @@ def test_database_config(settings, prefix, port):
 
 
 def test_environment_overrides_file(monkeypatch):
-    path = Path(__file__).resolve().parents[1] / ".env.example"
+    path = Path(__file__).resolve().parents[2] / ".env.example"
     monkeypatch.setenv("MYSQL_PORT", "3307")
     monkeypatch.delenv("POSTGRES_PORT", raising=False)
     values = load_settings(path)
@@ -46,7 +46,7 @@ def test_invalid_port(settings, port):
 def test_batch_size(monkeypatch):
     monkeypatch.delenv("BATCH_SIZE", raising=False)
     assert get_batch_size({}) == 20
-    path = Path(__file__).resolve().parents[1] / ".env.example"
+    path = Path(__file__).resolve().parents[2] / ".env.example"
     assert load_settings(path)["BATCH_SIZE"] == "20"
     assert get_batch_size({"BATCH_SIZE": "1000"}) == 1000
     monkeypatch.setenv("BATCH_SIZE", "1")

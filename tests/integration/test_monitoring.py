@@ -4,9 +4,10 @@ from uuid import UUID
 import pytest
 from psycopg.errors import NotNullViolation
 
-from etl.config import load_settings
-from etl.monitoring.destination import connect_datamart, insert_monitoring
-from etl.monitoring.source import read_source
+from etl.core.config import load_settings
+from etl.core.connections import connect_datamart
+from etl.extract.aggregates import read_source
+from etl.monitoring.transfer_runs import insert_monitoring
 
 
 @pytest.fixture

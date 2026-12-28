@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS etl_monitoring.batch_runs (
     UNIQUE (monitoring_id, batch_number)
 );
 
--- Upgrade existing tables without replacing previously assigned batch IDs.
+-- Lengkapi UUID yang masih kosong tanpa mengganti UUID transfer yang sudah ada.
 ALTER TABLE etl_monitoring.monitoring
     ALTER COLUMN batch_id SET DEFAULT gen_random_uuid();
 

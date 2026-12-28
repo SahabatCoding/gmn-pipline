@@ -4,12 +4,12 @@ from pathlib import Path
 
 from psycopg.rows import dict_row
 
-from etl.config import database_config, get_batch_size, load_settings
-from etl.connections import connect_mysql
-from etl.monitoring.destination import connect_datamart
-from etl.staging.destination import partition_name
-from etl.staging.progress import stage
-from etl.staging.service import transfer
+from etl.core.config import database_config, get_batch_size, load_settings
+from etl.core.connections import connect_datamart, connect_mysql
+from etl.extract.snapshot import open_snapshot
+from etl.load.partition import partition_name
+from etl.monitoring.progress import stage
+from etl.pipelines.transfer import transfer
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ def display(value):
 
 
 def write_report(start, day, row, batches, partition, attached, rows):
-    directory = Path(__file__).resolve().parents[1] / "report"
+    directory = Path(__file__).resolve().parents[2] / "report"
     directory.mkdir(exist_ok=True)
     path = directory / f"{start:%Y%m%d_%H%M%S_%f}_transfer_trans_gadai.md"
     lines = [
@@ -117,12 +117,10 @@ def test_transfer_database():
             day = db.execute("SELECT CURRENT_DATE").fetchone()[0]
             partition = "bronze_promas." + partition_name(day)
             before = database_state(db, partition)
-        # The initial SELECT starts an outer transaction. transfer() uses a savepoint.
+        # SELECT awal membuka transaksi luar. Setiap transaksi di transfer() memakai savepoint.
         try:
             with connect_mysql(database_config(settings, "MYSQL")) as mysql:
-                with stage(logger, "Pembukaan snapshot MySQL"):
-                    mysql.start_transaction(consistent_snapshot=True, isolation_level="REPEATABLE READ")
-                source = mysql.cursor(buffered=False)
+                source = open_snapshot(mysql)
                 batch_id, matches = transfer(source, db, day, batch_size=batch_size)
             with stage(logger, "Pembacaan hasil transfer"):
                 with db.cursor(row_factory=dict_row) as cursor:

@@ -1,3 +1,5 @@
+"""Catat durasi tiap tahap dan rangkum waktu yang dihabiskan selama transfer."""
+
 from contextlib import contextmanager
 from time import perf_counter
 
@@ -12,13 +14,18 @@ def number(value):
 
 @contextmanager
 def stage(logger, name, batch="", *, totals=None, result="selesai"):
+    """Ukur blok with dan tambahkan durasinya ke totals jika tahap berhasil.
+
+    Jika terjadi kesalahan, catat jenisnya lalu teruskan ke pemanggil
+    agar alur penanganan kegagalan tetap berjalan.
+    """
     label = f"{batch} | {name}" if batch else name
     logger.info("%s mulai", label)
     start = perf_counter()
     try:
         yield
     except Exception as error:
-        # Database messages can contain connection details or transaction rows.
+        # Pesan asli database dapat memuat rincian koneksi atau isi transaksi.
         logger.error("%s gagal setelah %s | %s", label, seconds(perf_counter() - start),
                      type(error).__name__)
         raise
@@ -30,6 +37,7 @@ def stage(logger, name, batch="", *, totals=None, result="selesai"):
 
 
 def summarize(logger, totals):
+    """Tampilkan akumulasi waktu tiap tahap dan tandai tahap yang paling lama."""
     for name, elapsed in totals.items():
         logger.info("Akumulasi %s | %s", name, seconds(elapsed))
     if totals:

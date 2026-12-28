@@ -1,37 +1,20 @@
-from datetime import date, timedelta
-from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from datetime import timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from psycopg.errors import CheckViolation, ForeignKeyViolation, NotNullViolation, UniqueViolation
 
-from etl.config import load_settings
-from etl.monitoring.destination import connect_datamart, insert_monitoring
-from etl.staging import batch_runs, service
-from etl.staging.destination import (
-    create_staging,
-    insert_details,
-    partition_name,
-    validate_staging,
-)
-
-DAY = date(2099, 12, 30)
-
-
-def make_rows(size):
-    return [
-        (i, f"test-{i}", i + 0.25, 2.5, DAY) if i % 2 else (i, None, None, None, None)
-        for i in range(size)
-    ]
-
-
-def source_cursor(rows):
-    cursor = Mock()
-    amounts = [row[2] for row in rows if row[2] is not None]
-    cursor.fetchone.return_value = (len(rows), sum(amounts) if amounts else None)
-    cursor.fetchmany.side_effect = [rows[i:i + 20] for i in range(0, len(rows), 20)] + [[]]
-    return cursor
+from etl.core.config import load_settings
+from etl.core.connections import connect_datamart
+from etl.load.copy import insert_details
+from etl.load.partition import partition_name
+from etl.load.staging import create_staging
+from etl.monitoring import batch_runs
+from etl.monitoring.transfer_runs import insert_monitoring
+from etl.pipelines import transfer as pipeline
+from etl.validation.aggregates import validate_staging
+from tests.helpers import DAY, make_rows, source_cursor
 
 
 def relation_exists(db, name):
@@ -56,9 +39,9 @@ def db(monkeypatch):
         ids.append(batch_id)
         return row_id, batch_id
 
-    monkeypatch.setattr(service, "insert_monitoring", track_insert)
+    monkeypatch.setattr(pipeline, "insert_monitoring", track_insert)
     with connect_datamart(load_settings()) as connection:
-        # Start an outer transaction so transfer() uses a savepoint, never a real commit.
+        # Buka transaksi luar agar semua perubahan dalam transfer() bisa dibatalkan setelah tes.
         before = row_counts(connection)
         names = ["staging_trans_gadai", partition_name(DAY), partition_name(DAY + timedelta(days=1))]
         assert not any(relation_exists(connection, name) for name in names)
@@ -94,7 +77,7 @@ def test_transfer(db, size, sizes, caplog):
     rows = make_rows(size)
     source = source_cursor(rows)
     metrics = []
-    batch_id, matches = service.transfer(source, db, DAY, metrics.append)
+    batch_id, matches = pipeline.transfer(source, db, DAY, metrics.append)
     assert matches
     logs = caplog.messages
     assert sum("SELECT detail mulai" in line for line in logs) == int(size > 0)
@@ -147,8 +130,8 @@ def test_missing_null_nosbg_row_prevents_attach(db, monkeypatch):
     def skip_first_row(cursor, batch_id, day, rows):
         insert_details(cursor, batch_id, day, rows[1:])
 
-    monkeypatch.setattr(service, "insert_details", skip_first_row)
-    batch_id, matches = service.transfer(source_cursor(make_rows(2)), db, DAY)
+    monkeypatch.setattr(pipeline, "insert_details", skip_first_row)
+    batch_id, matches = pipeline.transfer(source_cursor(make_rows(2)), db, DAY)
     assert not matches
     assert validation_row(db, batch_id) == (1, 1.25, 1, 0)
     assert not relation_exists(db, partition_name(DAY))
@@ -165,51 +148,16 @@ def test_missing_null_nosbg_row_prevents_attach(db, monkeypatch):
 def test_mismatch_keeps_staging(db, source_total, rows, expected):
     source = source_cursor(rows)
     source.fetchone.return_value = (len(rows), source_total)
-    batch_id, matches = service.transfer(source, db, DAY)
+    batch_id, matches = pipeline.transfer(source, db, DAY)
     assert not matches
     assert validation_row(db, batch_id) == expected
     assert not relation_exists(db, partition_name(DAY))
     with pytest.raises(ValueError, match="Staging"):
-        service.transfer(source_cursor([]), db, DAY)
+        pipeline.transfer(source_cursor([]), db, DAY)
     assert db.execute(
         "SELECT count(*) FROM bronze_promas.staging_trans_gadai WHERE batch_id = %s",
         (batch_id,),
     ).fetchone() == (len(rows),)
-
-
-def test_measurement_order(monkeypatch):
-    events = []
-    times = iter([1, 4, 10, 12])
-    samples = iter([35, 37])
-    batches = iter([make_rows(20), make_rows(1)])
-
-    def clock():
-        events.append("time")
-        return next(times)
-
-    def memory():
-        events.append("rss")
-        return SimpleNamespace(rss=next(samples) * 1024 ** 2)
-
-    def fetch(size):
-        events.append("fetch")
-        return next(batches)
-
-    source = Mock()
-    source.fetchmany.side_effect = fetch
-    source.execute.side_effect = lambda query: events.append("select")
-    monkeypatch.setattr(service, "perf_counter", clock)
-    monkeypatch.setattr(service.psutil, "Process", lambda: SimpleNamespace(memory_info=memory))
-    monkeypatch.setattr(service, "insert_details", lambda *args: events.append("insert"))
-    monkeypatch.setattr(service, "start_batch", lambda *args: events.append("running"))
-    monkeypatch.setattr(service, "mark_loaded", lambda *args: events.append("success"))
-    metrics = list(service.load_batches(source, MagicMock(), 1, uuid4(), DAY, 21))
-    assert metrics == [
-        service.BatchMetrics(20, 35, 3),
-        service.BatchMetrics(1, 37, 2),
-    ]
-    end = ["fetch", "insert", "time", "rss", "success"]
-    assert events == ["running", "time", "select"] + end + ["running", "time"] + end
 
 
 @pytest.mark.parametrize("column", ["batch_id", "as_of_date", "idGadai"])
@@ -234,10 +182,10 @@ def test_unique_per_date(db, duplicate):
 
 def test_same_rows_different_dates(db):
     for day in (DAY, DAY + timedelta(days=1)):
-        _, matches = service.transfer(source_cursor(make_rows(2)), db, day)
+        _, matches = pipeline.transfer(source_cursor(make_rows(2)), db, day)
         assert matches
     with pytest.raises(ValueError, match="Partisi"):
-        service.transfer(source_cursor([]), db, DAY)
+        pipeline.transfer(source_cursor([]), db, DAY)
 
 
 def test_no_monitoring_row(db):
@@ -251,7 +199,7 @@ def test_second_batch_failure(db, caplog):
     rows = make_rows(20)
     metrics = []
     with pytest.raises(UniqueViolation):
-        service.transfer(source_cursor(rows + [make_rows(21)[20], rows[0]]), db, DAY, metrics.append)
+        pipeline.transfer(source_cursor(rows + [make_rows(21)[20], rows[0]]), db, DAY, metrics.append)
     assert [m.row_count for m in metrics] == [20]
     assert any(record.levelname == "ERROR" and "Batch 2/2 | COPY PostgreSQL gagal" in record.message
                and "UniqueViolation" in record.message for record in caplog.records)
@@ -275,9 +223,9 @@ def test_missing_parent_fails_at_attach(db, monkeypatch):
         insert_details(cursor, uuid4(), day, rows)
 
     before = row_counts(db)
-    monkeypatch.setattr(service, "insert_details", insert_orphan)
+    monkeypatch.setattr(pipeline, "insert_details", insert_orphan)
     with pytest.raises(ForeignKeyViolation):
-        service.transfer(source_cursor(make_rows(2)), db, DAY)
+        pipeline.transfer(source_cursor(make_rows(2)), db, DAY)
     assert relation_exists(db, "staging_trans_gadai")
     assert not relation_exists(db, partition_name(DAY))
     assert row_counts(db) == (before[0] + 1, before[1])
@@ -313,7 +261,7 @@ def test_extract_failure(db, monkeypatch):
         run_ids.append(run_id)
         return run_id
 
-    monkeypatch.setattr(service, "start_batch", start)
+    monkeypatch.setattr(pipeline, "start_batch", start)
 
     def fail(size):
         observed.append(db.execute(
@@ -324,7 +272,7 @@ def test_extract_failure(db, monkeypatch):
 
     source.fetchmany.side_effect = fail
     with pytest.raises(RuntimeError, match="extract gagal"):
-        service.transfer(source, db, DAY)
+        pipeline.transfer(source, db, DAY)
     run_id, status, rows = observed[0]
     assert (status, rows) == ("RUNNING", 0)
     result = db.execute(
@@ -348,39 +296,8 @@ def test_retry_status_without_copy(db, monkeypatch):
 
     monkeypatch.setattr(batch_runs, "finish_batch", fail_once)
     copy = Mock(wraps=insert_details)
-    monkeypatch.setattr(service, "insert_details", copy)
-    _, matches = service.transfer(source_cursor(make_rows(7)), db, DAY)
+    monkeypatch.setattr(pipeline, "insert_details", copy)
+    _, matches = pipeline.transfer(source_cursor(make_rows(7)), db, DAY)
     assert matches
     assert len(calls) == 2 and calls[0] == calls[1]
     copy.assert_called_once()
-
-
-def test_custom_batch_size(monkeypatch, caplog):
-    from etl.staging import progress
-
-    clock = iter(range(100))
-    monkeypatch.setattr(progress, "perf_counter", lambda: next(clock))
-    source = source_cursor(make_rows(7))
-    source.fetchmany.side_effect = [make_rows(3), make_rows(3), make_rows(1)]
-    start = Mock()
-    monkeypatch.setattr(service, "start_batch", start)
-    for name in ("create_staging", "insert_details", "mark_loaded", "attach_partition"):
-        monkeypatch.setattr(service, name, Mock())
-    monkeypatch.setattr(service, "insert_monitoring", Mock(return_value=(1, uuid4())))
-    monkeypatch.setattr(service, "validate_staging", Mock(return_value=True))
-    metrics = []
-    service.transfer(source, MagicMock(), DAY, metrics.append, batch_size=3)
-    assert [item.row_count for item in metrics] == [3, 3, 1]
-    assert [c.args[0] for c in source.fetchmany.call_args_list] == [3, 3, 3]
-    assert [c.args[2] for c in start.call_args_list] == [1, 2, 3]
-
-    logs = caplog.messages
-    assert logs.index("MySQL | COUNT dan SUM mulai") < logs.index(
-        "MySQL | COUNT dan SUM selesai dalam 1,000 detik"
-    ) < logs.index("Batch 1/3 | SELECT detail mulai") < logs.index(
-        "Batch 1/3 | Extract MySQL mulai"
-    )
-    assert "Batch 1/3 | COMMIT berhasil dalam 1,000 detik" in logs
-    assert "Akumulasi Extract MySQL | 3,000 detik" in logs
-    assert "Akumulasi SELECT detail | 1,000 detik" in logs
-    assert "Tahap terlama | batch_runs RUNNING | 3,000 detik" in logs

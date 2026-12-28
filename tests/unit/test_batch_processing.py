@@ -1,0 +1,73 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+from uuid import uuid4
+
+from etl.monitoring import metrics as batch_metrics
+from etl.monitoring import progress
+from etl.pipelines import transfer as pipeline
+from tests.helpers import DAY, make_rows, source_cursor
+
+
+def test_measurement_order(monkeypatch):
+    events = []
+    times = iter([1, 4, 10, 12])
+    samples = iter([35, 37])
+    batches = iter([make_rows(20), make_rows(1)])
+
+    def clock():
+        events.append("time")
+        return next(times)
+
+    def memory():
+        events.append("rss")
+        return SimpleNamespace(rss=next(samples) * 1024 ** 2)
+
+    def fetch(size):
+        events.append("fetch")
+        return next(batches)
+
+    source = Mock()
+    source.fetchmany.side_effect = fetch
+    source.execute.side_effect = lambda query: events.append("select")
+    monkeypatch.setattr(pipeline, "perf_counter", clock)
+    monkeypatch.setattr(batch_metrics, "perf_counter", clock)
+    monkeypatch.setattr(pipeline.psutil, "Process", lambda: SimpleNamespace(memory_info=memory))
+    monkeypatch.setattr(pipeline, "insert_details", lambda *args: events.append("insert"))
+    monkeypatch.setattr(pipeline, "start_batch", lambda *args: events.append("running"))
+    monkeypatch.setattr(pipeline, "mark_loaded", lambda *args: events.append("success"))
+    metrics = list(pipeline.load_batches(source, MagicMock(), 1, uuid4(), DAY, 21))
+    assert metrics == [
+        batch_metrics.BatchMetrics(20, 35, 3),
+        batch_metrics.BatchMetrics(1, 37, 2),
+    ]
+    end = ["fetch", "insert", "time", "rss", "success"]
+    assert events == ["running", "time", "select"] + end + ["running", "time"] + end
+
+
+def test_custom_batch_size(monkeypatch, caplog):
+    clock = iter(range(100))
+    monkeypatch.setattr(progress, "perf_counter", lambda: next(clock))
+    source = source_cursor(make_rows(7))
+    source.fetchmany.side_effect = [make_rows(3), make_rows(3), make_rows(1)]
+    start = Mock()
+    monkeypatch.setattr(pipeline, "start_batch", start)
+    for name in ("create_staging", "insert_details", "mark_loaded", "attach_partition"):
+        monkeypatch.setattr(pipeline, name, Mock())
+    monkeypatch.setattr(pipeline, "insert_monitoring", Mock(return_value=(1, uuid4())))
+    monkeypatch.setattr(pipeline, "validate_staging", Mock(return_value=True))
+    metrics = []
+    pipeline.transfer(source, MagicMock(), DAY, metrics.append, batch_size=3)
+    assert [item.row_count for item in metrics] == [3, 3, 1]
+    assert [c.args[0] for c in source.fetchmany.call_args_list] == [3, 3, 3]
+    assert [c.args[2] for c in start.call_args_list] == [1, 2, 3]
+
+    logs = caplog.messages
+    assert logs.index("MySQL | COUNT dan SUM mulai") < logs.index(
+        "MySQL | COUNT dan SUM selesai dalam 1,000 detik"
+    ) < logs.index("Batch 1/3 | SELECT detail mulai") < logs.index(
+        "Batch 1/3 | Extract MySQL mulai"
+    )
+    assert "Batch 1/3 | COMMIT berhasil dalam 1,000 detik" in logs
+    assert "Akumulasi Extract MySQL | 3,000 detik" in logs
+    assert "Akumulasi SELECT detail | 1,000 detik" in logs
+    assert "Tahap terlama | batch_runs RUNNING | 3,000 detik" in logs

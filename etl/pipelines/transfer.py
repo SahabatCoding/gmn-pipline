@@ -1,45 +1,39 @@
+"""Koordinasikan pembacaan snapshot, pemuatan per batch, validasi, dan pemasangan partisi."""
+
 import logging
 from contextlib import ExitStack
 from functools import partial
-from dataclasses import dataclass
 from time import perf_counter
 
 import psutil
 from psycopg.pq import TransactionStatus
 
-from etl.config import DEFAULT_BATCH_SIZE
-from etl.monitoring.destination import insert_monitoring
-from etl.monitoring.source import read_aggregates
-from etl.staging.batch_runs import finish_batch, mark_loaded, start_batch
-from etl.staging.destination import (
-    attach_partition,
-    create_staging,
-    insert_details,
-    validate_staging,
-)
-from etl.staging.progress import number, seconds, stage, summarize
+from etl.core.config import DEFAULT_BATCH_SIZE
+from etl.extract.aggregates import read_aggregates
+from etl.extract.reader import read_batch, select_details
+from etl.load.copy import insert_details
+from etl.load.partition import attach_partition
+from etl.load.staging import create_staging
+from etl.monitoring.batch_runs import finish_batch, mark_loaded, start_batch
+from etl.monitoring.metrics import measure
+from etl.monitoring.progress import number, seconds, stage, summarize
+from etl.monitoring.transfer_runs import insert_monitoring
+from etl.validation.aggregates import validate_staging
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class BatchMetrics:
-    row_count: int
-    memory_mb: float
-    duration_seconds: float
-
-
-def measure(process, start, row_count):
-    duration = perf_counter() - start
-    memory = process.memory_info().rss / (1024 ** 2)
-    return BatchMetrics(row_count, memory, duration)
-
-
 def load_batches(source, db, monitoring_id, batch_id, day, row_count,
                  batch_size=DEFAULT_BATCH_SIZE, *, totals=None):
+    """Kirim metrik ke pemanggil setiap kali satu batch selesai dicatat.
+
+    row_count berasal dari COUNT(*) pada snapshot yang sama. Jika sumber
+    kosong, transfer langsung menuju validasi tanpa membuat catatan batch.
+    """
     if not row_count:
         logger.info("0 baris, tidak ada batch")
         return
+    # Bulatkan ke atas agar sisa baris tetap mendapat satu batch terakhir.
     batch_count = (row_count + batch_size - 1) // batch_size
     logger.info("Sumber %s baris | %s baris per batch | %s batch",
                 number(row_count), number(batch_size), number(batch_count))
@@ -51,20 +45,14 @@ def load_batches(source, db, monitoring_id, batch_id, day, row_count,
             run_id = start_batch(db, monitoring_id, index)
         start = perf_counter()
         try:
+            # Batch berikutnya melanjutkan cursor yang sama agar pembacaan tidak kembali ke awal.
             if offset == 0:
                 with timed("SELECT detail"):
-                    source.execute(
-                        """
-                        SELECT idGadai, noSbg, nilaiPinjaman, biayaAdmin, tglJatuhTempo
-                        FROM trans_gadai
-                        """
-                    )
+                    select_details(source)
             with timed("Extract MySQL"):
-                rows = source.fetchmany(batch_size)
-                if len(rows) != min(batch_size, row_count - offset):
-                    raise RuntimeError("Jumlah baris yang dibaca berbeda dari snapshot MySQL.")
+                rows = read_batch(source, batch_size, row_count - offset)
             nested = db.info.transaction_status == TransactionStatus.INTRANS
-            # Close the transaction separately to measure only the release/commit.
+            # Ukur waktu COPY terpisah dari COMMIT atau pelepasan savepoint saat pengujian.
             with ExitStack() as stack:
                 with timed("COPY PostgreSQL"):
                     stack.enter_context(db.transaction())
@@ -74,6 +62,7 @@ def load_batches(source, db, monitoring_id, batch_id, day, row_count,
                            result="selesai" if nested else "berhasil"):
                     stack.close()
         except Exception as error:
+            # Kegagalan menghentikan transfer. Batch yang sudah di-commit tetap ada di staging.
             metrics = measure(process, start, 0)
             with timed("batch_runs FAILED"):
                 finish_batch(db, run_id, metrics, f"{type(error).__name__}: {error}")
@@ -91,6 +80,12 @@ def load_batches(source, db, monitoring_id, batch_id, day, row_count,
 
 
 def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE):
+    """Muat satu snapshot dan kembalikan UUID transfer serta hasil validasi.
+
+    source adalah cursor MySQL dan db adalah koneksi PostgreSQL. Jika diberikan,
+    on_batch menerima metrik setiap batch yang berhasil. Partisi hanya dipasang
+    setelah jumlah baris dan total pinjaman cocok.
+    """
     if batch_size < 1:
         raise ValueError("BATCH_SIZE harus berupa bilangan bulat positif")
     totals = {}
@@ -100,6 +95,7 @@ def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE):
     try:
         with timed("MySQL | COUNT dan SUM"):
             row_count, total = read_aggregates(source)
+        # Jika staging tidak bisa dibuat, catatan monitoring baru juga dibatalkan.
         with db.transaction():
             with timed("Pembuatan monitoring"):
                 monitoring_id, batch_id = insert_monitoring(db, row_count, total)
@@ -117,6 +113,7 @@ def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE):
                 with timed("Pemasangan partisi"):
                     attach_partition(db, day)
             else:
+                # Selisih adalah hasil validasi yang perlu disimpan bersama staging untuk diperiksa.
                 logger.warning("Validasi berbeda, partisi tidak dipasang")
         return batch_id, matches
     finally:
