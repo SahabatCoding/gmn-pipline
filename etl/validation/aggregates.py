@@ -1,30 +1,31 @@
-"""Bandingkan agregat sumber dengan seluruh isi staging sebelum pemasangan partisi."""
+"""Periksa seluruh staging dalam satu pemindaian tanpa menyaring baris yang salah."""
 
-def validate_staging(db, batch_id):
-    """Simpan selisih sumber dikurangi tujuan untuk UUID transfer ini.
+from dataclasses import dataclass
+from decimal import Decimal
 
-    Kembalikan True jika jumlah baris dan total pinjaman sama persis.
-    Dua nilai SUM yang sama-sama NULL terbaca sebagai None dan dianggap cocok.
-    """
-    result = db.execute(
-        """
-        WITH totals AS (
-            SELECT COUNT(*) AS n, SUM("nilaiPinjaman")::numeric AS total
-            FROM bronze_promas.staging_trans_gadai
-        )
-        UPDATE etl_monitoring.monitoring AS m
-        SET updated_at = clock_timestamp(),
-            destination_count = totals.n,
-            destination_sum = totals.total,
-            count_difference = m.source_count - totals.n,
-            sum_difference = m.source_sum - totals.total
-        FROM totals
-        WHERE m.batch_id = %s
-        RETURNING m.source_count, m.destination_count, m.source_sum, m.destination_sum
-        """,
-        (batch_id,),
-    )
-    if result.rowcount != 1:
-        raise RuntimeError("Validasi harus memperbarui tepat satu baris monitoring.")
-    source_count, dest_count, source_sum, dest_sum = result.fetchone()
-    return source_count == dest_count and source_sum == dest_sum
+
+@dataclass(frozen=True)
+class StagingTotals:
+    count: int
+    total: Decimal | None
+    wrong_uuid: int
+    wrong_date: int
+
+    def mismatch(self, batches):
+        if self.wrong_uuid or self.wrong_date:
+            return f"Staging tidak sesuai (UUID salah {self.wrong_uuid}, tanggal salah {self.wrong_date})"
+        if self.count != batches.source_count or self.total != batches.source_sum:
+            return "COUNT atau SUM staging berbeda dari sumber"
+        return None
+
+
+def validate_staging(db, batch_id, day):
+    """Tahan penulisan dari sesi lain sampai transaksi finalisasi selesai."""
+    db.execute("LOCK TABLE bronze_promas.staging_trans_gadai IN SHARE ROW EXCLUSIVE MODE")
+    row = db.execute(
+        """SELECT COUNT(*), SUM("nilaiPinjaman")::numeric,
+                  COUNT(*) FILTER (WHERE batch_id IS DISTINCT FROM %s),
+                  COUNT(*) FILTER (WHERE as_of_date IS DISTINCT FROM %s)
+           FROM bronze_promas.staging_trans_gadai""", (batch_id, day),
+    ).fetchone()
+    return StagingTotals(*row)

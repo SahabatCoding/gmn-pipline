@@ -15,7 +15,7 @@ from etl.core.config import DEFAULT_BATCH_SIZE
 from etl.extract.aggregates import read_aggregates
 from etl.extract.reader import read_batch, select_details
 from etl.load.copy import insert_details
-from etl.load.partition import attach_partition
+from etl.load.partition import attach_partition, rename_partition
 from etl.load.staging import create_staging
 from etl.monitoring.batch_runs import (
     batch_stage, mark_failed, mark_success, save_final_metrics, start_batch,
@@ -24,6 +24,7 @@ from etl.monitoring.metrics import batch_metrics, complete_metrics, rss
 from etl.monitoring.progress import number, seconds, stage, summarize
 from etl.monitoring.transfer_runs import monitor_run, safe_error
 from etl.validation.aggregates import validate_staging
+from etl.validation.batches import validate_batches
 
 logger = logging.getLogger(__name__)
 
@@ -160,27 +161,56 @@ def _transfer(db, source, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, 
         summarize(logger, totals)
 
 
-def finalize(db, run, day, timed):
-    """Pertahankan hasil validasi bila pemasangan gagal di dalam savepoint."""
-    run.set_stage(db, "VALIDATION")
-    failure = None
-    with db.transaction():
+def _publish(db, run, day, timed):
+    """Tahap internal dicatat di Python agar lokasi kegagalan bertahan sesudah rollback."""
+    run.stage = "VALIDATE_BATCHES"
+    with timed("Validasi batch_runs"):
+        batches = validate_batches(db, run, day)
+    run.error = batches.error
+    if not run.error:
+        run.stage = "VALIDATION"
         with timed("Validasi agregat staging"):
-            matches = validate_staging(db, run.batch_id)
-        if not matches:
-            run.validation = "FAILED"
-            run.error = "COUNT atau SUM staging berbeda dari sumber"
-            logger.warning("Validasi berbeda, partisi tidak dipasang")
-            return False
+            run.totals = validate_staging(db, run.batch_id, day)
+            run.error = run.totals.mismatch(batches)
+    if run.error:
+        run.validation = "FAILED"
+        logger.warning("%s, partisi tidak dipasang", run.error)
+    else:
         run.validation = "SUCCESS"
-        logger.info("Validasi cocok")
-        run.set_stage(db, "ATTACH_PARTITION")
-        try:
-            with timed("Pemasangan partisi"), db.transaction():
-                attach_partition(db, day)
-        except Exception as error:
-            failure = error
-    if failure is not None:
-        raise failure
-    run.partition = "SUCCESS"
-    return True
+        run.stage = "ATTACH_PARTITION"
+        with timed("Pemasangan partisi"):
+            attach_partition(db, day)
+        run.stage = "RENAME_PARTITION"
+        with timed("Perubahan nama partisi"):
+            rename_partition(db, day)
+        run.partition = "SUCCESS"
+        run.stage = "FINALIZE_MONITORING"
+    with timed("Pembaruan akhir monitoring"):
+        run.finish(db)
+
+
+def finalize(db, run, day, timed):
+    """Publikasikan partisi dan status akhir bersama dalam satu COMMIT atau SAVEPOINT."""
+    initial = db.info.transaction_status
+    nested = initial == TransactionStatus.INTRANS
+    closing = False
+    try:
+        with ExitStack() as stack:
+            stack.enter_context(db.transaction())
+            _publish(db, run, day, timed)
+            with timed("SAVEPOINT finalisasi" if nested else "COMMIT finalisasi"):
+                closing = True
+                stack.close()
+                run.finalized = True
+    except BaseException as error:
+        rejected = isinstance(error, (IntegrityError, SerializationFailure, DeadlockDetected))
+        if db.closed or db.info.transaction_status != initial or (closing and not rejected):
+            run.final_outcome_unknown = True
+            logger.error("Hasil transaksi finalisasi belum terkonfirmasi, status tidak ditulis ulang")
+        raise
+
+    try:
+        run.update_duration(db)
+    except Exception as error:
+        logger.warning("Durasi finalisasi tidak diperbarui (%s), status tetap tersimpan", safe_error(error))
+    return run.validation == "SUCCESS"

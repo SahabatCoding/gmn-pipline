@@ -9,13 +9,17 @@ def partition_name(day):
 
 
 def attach_partition(db, day):
-    """Hubungkan staging ke tabel induk lalu ubah namanya dalam transaksi pemanggil."""
+    """Hubungkan staging ke tabel induk dalam transaksi pemanggil."""
     db.execute(
         sql.SQL(
             "ALTER TABLE bronze_promas.trans_gadai "
             "ATTACH PARTITION bronze_promas.staging_trans_gadai FOR VALUES IN ({})"
         ).format(sql.Literal(day))
     )
+
+
+def rename_partition(db, day):
+    """Ganti nama staging yang sudah terpasang tanpa menutup transaksi."""
     db.execute(
         sql.SQL("ALTER TABLE bronze_promas.staging_trans_gadai RENAME TO {}").format(
             sql.Identifier(partition_name(day))

@@ -1,9 +1,11 @@
 """Kelola satu eksekusi transfer atau agregasi mandiri."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from uuid import UUID
+
+from etl.validation.aggregates import StagingTotals
 
 
 def insert_monitoring(db, count, total):
@@ -50,6 +52,10 @@ class Run:
     partition: str | None = None
     error: str | None = None
     batch_outcome_unknown: bool = False
+    final_outcome_unknown: bool = False
+    finalized: bool = False
+    totals: StagingTotals | None = None
+    started: float = field(default_factory=perf_counter)
 
     def set_stage(self, db, stage):
         self.stage = stage
@@ -70,16 +76,35 @@ class Run:
                 (count, total, batches, self.id),
             )
 
-    def finish(self, db, duration):
+    def finish(self, db):
+        """Tulis hasil sekali dalam transaksi pemanggil, termasuk bukti setelah rollback."""
+        count = self.totals.count if self.totals else None
+        total = self.totals.total if self.totals else None
+        result = db.execute(
+            """UPDATE etl_monitoring.monitoring
+               SET destination_count = %s, destination_sum = %s,
+                   count_difference = source_count - %s, sum_difference = source_sum - %s,
+                   status = %s, current_stage = %s, validation_status = %s,
+                   partition_status = %s, error_message = %s, duration_seconds = %s,
+                   finished_at = clock_timestamp(), updated_at = clock_timestamp()
+               WHERE id = %s AND batch_id = %s AND status = 'RUNNING'""",
+            (count, total, count, total,
+             "FAILED" if self.error else "SUCCESS", self.stage if self.error else "COMPLETED",
+             self.validation, self.partition, self.error, perf_counter() - self.started,
+             self.id, self.batch_id),
+        )
+        if result.rowcount != 1:
+            raise RuntimeError("Pembaruan akhir harus mengubah tepat satu transfer aktif.")
+
+    def update_duration(self, db):
+        """Sesudah COMMIT hanya waktu yang boleh diperbarui."""
+        duration = perf_counter() - self.started
         with db.transaction():
             db.execute(
                 """UPDATE etl_monitoring.monitoring
-                   SET status = %s, current_stage = %s, validation_status = %s,
-                       partition_status = %s, error_message = %s, duration_seconds = %s,
-                       finished_at = clock_timestamp(), updated_at = clock_timestamp()
-                   WHERE id = %s""",
-                ("FAILED" if self.error else "SUCCESS", self.stage if self.error else "COMPLETED",
-                 self.validation, self.partition, self.error, duration, self.id),
+                   SET duration_seconds = %s, updated_at = clock_timestamp()
+                   WHERE id = %s AND batch_id = %s AND status IN ('SUCCESS', 'FAILED')""",
+                (duration, self.id, self.batch_id),
             )
 
 
@@ -97,20 +122,23 @@ def monitor_run(db, *, day=None, batch_size=None, batch_id=None):
                RETURNING id, batch_id""",
             (batch_id, "TRANSFER" if day else "SOURCE_ONLY", day,
              "bronze_promas.trans_gadai" if day else None, batch_size),
-        ).fetchone())
+        ).fetchone(), started=start)
     try:
         yield run
     except BaseException as error:
+        if run.finalized or run.final_outcome_unknown or run.batch_outcome_unknown or db.closed:
+            raise
         run.error = safe_error(error)
-        if run.stage == "VALIDATION":
-            run.validation = "FAILED"
-        elif run.stage == "ATTACH_PARTITION":
+        if run.validation == "SUCCESS":
             run.partition = "FAILED"
-        if not db.closed and not run.batch_outcome_unknown:
-            try:
-                run.finish(db, perf_counter() - start)
-            except Exception as recording_error:
-                error.add_note(f"Gagal memperbarui monitoring ({safe_error(recording_error)})")
+        try:
+            with db.transaction():
+                run.finish(db)
+        except Exception as recording_error:
+            error.add_note(f"Gagal memperbarui monitoring ({safe_error(recording_error)})")
         raise
     else:
-        run.finish(db, perf_counter() - start)
+        if not run.finalized:
+            # Monitoring mandiri tidak menjalankan finalisasi partisi.
+            with db.transaction():
+                run.finish(db)

@@ -13,7 +13,8 @@ from etl.load.staging import create_staging
 from etl.monitoring import batch_runs
 from etl.monitoring.transfer_runs import insert_monitoring
 from etl.pipelines import transfer as pipeline
-from etl.validation.aggregates import validate_staging
+from etl.validation.batches import validate_batches
+from etl.monitoring.transfer_runs import Run
 from tests.helpers import DAY, make_rows, source_cursor
 
 
@@ -208,7 +209,7 @@ def test_same_rows_different_dates(db):
 def test_no_monitoring_row(db):
     create_staging(db, DAY)
     with pytest.raises(RuntimeError, match="tepat satu"):
-        validate_staging(db, uuid4())
+        validate_batches(db, Run(-1, uuid4()), DAY)
 
 
 def test_second_batch_failure(db, caplog):
@@ -237,15 +238,15 @@ def test_second_batch_failure(db, caplog):
     ).fetchall() == [("SUCCESS", 20, False), ("FAILED", 0, True)]
 
 
-def test_missing_parent_fails_at_attach(db, monkeypatch):
+def test_wrong_uuid_fails_validation(db, monkeypatch):
     def insert_orphan(cursor, batch_id, day, rows):
         insert_details(cursor, uuid4(), day, rows)
 
     before = row_counts(db)
     monkeypatch.setattr(pipeline, "insert_details", insert_orphan)
-    with pytest.raises(ForeignKeyViolation):
-        pipeline.transfer(source_cursor(make_rows(2)), db, DAY)
-    assert_failed(db, "ATTACH_PARTITION", "SUCCESS", "FAILED")
+    _, matches = pipeline.transfer(source_cursor(make_rows(2)), db, DAY)
+    assert not matches
+    assert_failed(db, "VALIDATION", "FAILED")
     assert relation_exists(db, "staging_trans_gadai")
     assert not relation_exists(db, partition_name(DAY))
     assert row_counts(db) == (before[0] + 1, before[1])

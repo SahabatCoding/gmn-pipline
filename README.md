@@ -127,11 +127,15 @@ GROUP BY m.id
 ORDER BY m.id DESC LIMIT 10;
 ```
 
-Setelah batch terakhir, proses membandingkan `COUNT(*)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
+### Tahap 6 - Finalisasi atomik
 
-- Jika cocok, staging menjadi partisi `bronze_promas.trans_gadai_YYYYMMDD`. Sumber kosong menghasilkan partisi kosong tanpa pengukuran batch.
-- Jika berbeda, perintah mengembalikan kode keluar 1 dan menyimpan `bronze_promas.staging_trans_gadai` untuk diperiksa bersama baris monitoring berdasarkan UUID yang ditampilkan.
-- Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti.
-- Jika pembacaan gagal atau COPY berhasil di-rollback, batch tersebut tercatat `FAILED` dengan pesan kesalahan dan 0 baris. Batch sebelumnya tetap tersimpan di staging. Periksa hasilnya sebelum menjalankan ulang transfer.
+Setelah seluruh batch selesai, PostgreSQL memeriksa nomor batch, status SUCCESS, dan jumlah baris untuk satu transfer. Staging dikunci selama pemeriksaan dan pemasangan partisi. Satu query memeriksa seluruh staging untuk membandingkan COUNT dan SUM dengan sumber serta mendeteksi UUID dan tanggal yang salah.
+
+- Jika pemeriksaan lolos, ATTACH, perubahan nama menjadi `bronze_promas.trans_gadai_YYYYMMDD`, dan pembaruan monitoring SUCCESS terjadi dalam satu transaksi. Sumber kosong menghasilkan partisi kosong tanpa batch.
+- Jika validasi berbeda, status FAILED dan bukti yang tersedia disimpan tanpa memasang partisi. Periksa `current_stage` dan `error_message` untuk UUID transfer tersebut.
+- Jika pemasangan atau pembaruan akhir gagal, rollback membatalkan perubahan partisi. Batch yang telah berhasil tetap ada di staging. Aplikasi mencatat kegagalan setelah rollback terkonfirmasi.
+- Jika hasil transaksi belum diketahui, aplikasi berhenti tanpa menulis ulang status akhir. Kegagalan memperbarui durasi sesudah COMMIT hanya menghasilkan peringatan.
+
+Jalankan `python -m pytest -v tests/integration/test_atomic_finalization.py` untuk mengamati publikasi dari dua sesi PostgreSQL. Tes memakai database sementara dan memerlukan hak `CREATEDB`. Hasil tersedia di `report/*_atomic_finalization.md`.
 
 Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/integration/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
