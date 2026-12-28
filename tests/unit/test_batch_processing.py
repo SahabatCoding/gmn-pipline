@@ -1,9 +1,13 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
+from mysql.connector.errors import OperationalError
+
 from etl.monitoring import metrics as batch_metrics
 from etl.monitoring import progress
+from etl.monitoring.transfer_runs import Run, safe_error
 from etl.pipelines import transfer as pipeline
 from tests.helpers import DAY, make_rows, source_cursor
 
@@ -11,7 +15,9 @@ from tests.helpers import DAY, make_rows, source_cursor
 def test_measurement_order(monkeypatch):
     events = []
     times = iter([1, 4, 10, 12])
-    samples = iter([35, 37])
+    samples = iter([31, 33, 35, 32, 34, 37])
+    ticks = iter(range(100))
+    monkeypatch.setattr(progress, "perf_counter", lambda: next(ticks))
     batches = iter([make_rows(20), make_rows(1)])
 
     def clock():
@@ -35,16 +41,17 @@ def test_measurement_order(monkeypatch):
     monkeypatch.setattr(pipeline, "insert_details", lambda *args: events.append("insert"))
     monkeypatch.setattr(pipeline, "start_batch", lambda *args: events.append("running"))
     monkeypatch.setattr(pipeline, "mark_loaded", lambda *args: events.append("success"))
-    metrics = list(pipeline.load_batches(source, MagicMock(), 1, uuid4(), DAY, 21))
+    metrics = list(pipeline.load_batches(source, MagicMock(), Run(1, uuid4()), DAY, 21))
     assert metrics == [
-        batch_metrics.BatchMetrics(20, 35, 3),
-        batch_metrics.BatchMetrics(1, 37, 2),
+        batch_metrics.BatchMetrics(20, 35, 3, 2, 1, 1, 31, 33),
+        batch_metrics.BatchMetrics(1, 37, 2, 1, 1, 1, 32, 34),
     ]
-    end = ["fetch", "insert", "time", "rss", "success"]
+    end = ["fetch", "rss", "insert", "rss", "time", "rss", "success"]
     assert events == ["running", "time", "select"] + end + ["running", "time"] + end
 
 
 def test_custom_batch_size(monkeypatch, caplog):
+    caplog.set_level("INFO")
     clock = iter(range(100))
     monkeypatch.setattr(progress, "perf_counter", lambda: next(clock))
     source = source_cursor(make_rows(7))
@@ -53,7 +60,7 @@ def test_custom_batch_size(monkeypatch, caplog):
     monkeypatch.setattr(pipeline, "start_batch", start)
     for name in ("create_staging", "insert_details", "mark_loaded", "attach_partition"):
         monkeypatch.setattr(pipeline, name, Mock())
-    monkeypatch.setattr(pipeline, "insert_monitoring", Mock(return_value=(1, uuid4())))
+    monkeypatch.setattr(pipeline, "monitor_run", Mock(return_value=nullcontext(Run(1, uuid4()))))
     monkeypatch.setattr(pipeline, "validate_staging", Mock(return_value=True))
     metrics = []
     pipeline.transfer(source, MagicMock(), DAY, metrics.append, batch_size=3)
@@ -71,3 +78,10 @@ def test_custom_batch_size(monkeypatch, caplog):
     assert "Akumulasi Extract MySQL | 3,000 detik" in logs
     assert "Akumulasi SELECT detail | 1,000 detik" in logs
     assert "Tahap terlama | batch_runs RUNNING | 3,000 detik" in logs
+
+
+def test_safe_mysql_error():
+    message = safe_error(OperationalError(msg="password=secret", errno=2013, sqlstate="HY000"))
+    assert "2013" in message and "HY000" in message
+    assert "Koneksi MySQL terputus" in message
+    assert "secret" not in message

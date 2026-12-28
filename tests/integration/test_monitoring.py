@@ -77,3 +77,24 @@ def test_batch_id_cannot_be_null(datamart):
 @pytest.mark.parametrize("count,total", [(0, None), (2, Decimal("123456789012345.67"))])
 def test_monitoring_values(datamart, count, total):
     check_insert(datamart, count, total)
+
+
+def test_source_only(datamart, monkeypatch):
+    from contextlib import nullcontext
+    from etl.pipelines import monitoring
+
+    datamart.execute("SELECT 1")
+    monkeypatch.setattr(monitoring, "connect_datamart", lambda settings: nullcontext(datamart))
+    monkeypatch.setattr(monitoring, "read_source", lambda settings: (7, 25))
+    try:
+        monitoring.main()
+        assert datamart.execute("""
+            SELECT run_type,status,current_stage,source_count,source_sum,validation_status,
+                   partition_status,batch_size,total_batches,destination_table,
+                   EXISTS (SELECT FROM etl_monitoring.batch_runs WHERE monitoring_id=m.id)
+            FROM etl_monitoring.monitoring m ORDER BY id DESC LIMIT 1
+        """).fetchone() == (
+            "SOURCE_ONLY", "SUCCESS", "COMPLETED", 7, 25, None, None, None, None, None, False
+        )
+    finally:
+        datamart.rollback()

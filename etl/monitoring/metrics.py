@@ -10,11 +10,25 @@ class BatchMetrics:
     row_count: int
     memory_mb: float
     duration_seconds: float
+    extract_duration_seconds: float | None = None
+    load_duration_seconds: float | None = None
+    transaction_duration_seconds: float | None = None
+    extract_memory_mb: float | None = None
+    load_memory_mb: float | None = None
 
 
-def measure(process, start, row_count):
-    """Hitung waktu sejak start dan baca RAM fisik proses (RSS) pada saat pengukuran."""
+def rss(process):
+    """Baca RSS sesaat dalam MiB."""
+    return process.memory_info().rss / (1024 ** 2)
+
+
+def measure(process, start, row_count, timings, extract_memory, load_memory):
+    extract = None
+    if "SELECT detail" in timings or "Extract MySQL" in timings:
+        extract = timings.get("SELECT detail", 0) + timings.get("Extract MySQL", 0)
     duration = perf_counter() - start
-    # Angka ini bisa lebih rendah dari puncak penggunaan RAM selama COPY.
-    memory = process.memory_info().rss / (1024 ** 2)
-    return BatchMetrics(row_count, memory, duration)
+    return BatchMetrics(
+        row_count, rss(process), duration, extract,
+        timings.get("COPY PostgreSQL"), timings.get("COMMIT", timings.get("SAVEPOINT")),
+        extract_memory, load_memory,
+    )

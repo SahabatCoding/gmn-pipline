@@ -34,12 +34,14 @@ def row_counts(db):
 def db(monkeypatch):
     ids = []
 
-    def track_insert(connection, count, total):
-        row_id, batch_id = insert_monitoring(connection, count, total)
-        ids.append(batch_id)
-        return row_id, batch_id
+    original = pipeline.monitor_run
 
-    monkeypatch.setattr(pipeline, "insert_monitoring", track_insert)
+    def track_run(connection, **kwargs):
+        kwargs["batch_id"] = kwargs.get("batch_id") or uuid4()
+        ids.append(kwargs["batch_id"])
+        return original(connection, **kwargs)
+
+    monkeypatch.setattr(pipeline, "monitor_run", track_run)
     with connect_datamart(load_settings()) as connection:
         # Buka transaksi luar agar semua perubahan dalam transfer() bisa dibatalkan setelah tes.
         before = row_counts(connection)
@@ -74,11 +76,21 @@ def validation_row(db, batch_id):
 
 @pytest.mark.parametrize("size,sizes", [(0, []), (7, [7]), (20, [20]), (45, [20, 20, 5])])
 def test_transfer(db, size, sizes, caplog):
+    caplog.set_level("INFO")
     rows = make_rows(size)
     source = source_cursor(rows)
     metrics = []
     batch_id, matches = pipeline.transfer(source, db, DAY, metrics.append)
     assert matches
+    assert db.execute("""
+        SELECT status, run_type, current_stage, validation_status, partition_status,
+               batch_size, total_batches, as_of_date, finished_at >= started_at,
+               updated_at >= started_at, duration_seconds >= 0
+        FROM etl_monitoring.monitoring WHERE batch_id = %s
+    """, (batch_id,)).fetchone() == (
+        "SUCCESS", "TRANSFER", "COMPLETED", "SUCCESS", "SUCCESS",
+        20, len(sizes), DAY, True, True, True,
+    )
     logs = caplog.messages
     assert sum("SELECT detail mulai" in line for line in logs) == int(size > 0)
     assert sum("SAVEPOINT selesai" in line for line in logs) == len(sizes)
@@ -101,7 +113,9 @@ def test_transfer(db, size, sizes, caplog):
     assert count == size
     runs = db.execute(
         """
-        SELECT batch_number, row_count, b.status, error_message, duration_seconds, memory_mb
+        SELECT batch_number, row_count, b.status, b.error_message, b.duration_seconds, b.memory_mb,
+               b.current_stage, b.finished_at >= b.started_at, extract_duration_seconds,
+               load_duration_seconds, transaction_duration_seconds, extract_memory_mb, load_memory_mb
         FROM etl_monitoring.batch_runs b JOIN etl_monitoring.monitoring m ON m.id = b.monitoring_id
         WHERE m.batch_id = %s ORDER BY batch_number
         """,
@@ -111,6 +125,8 @@ def test_transfer(db, size, sizes, caplog):
         (i, n, "SUCCESS", None) for i, n in enumerate(sizes, 1)
     ]
     for run, metric in zip(runs, metrics):
+        assert run[6:8] == ("COMPLETED", True)
+        assert all(value >= 0 for value in run[8:11]) and min(run[11:]) > 0
         assert float(run[4]) == pytest.approx(metric.duration_seconds, abs=0.00051)
         assert float(run[5]) == pytest.approx(metric.memory_mb, abs=0.0051)
     assert validation_row(db, batch_id) == (count, total, 0, None if total is None else 0)
@@ -151,6 +167,7 @@ def test_mismatch_keeps_staging(db, source_total, rows, expected):
     batch_id, matches = pipeline.transfer(source, db, DAY)
     assert not matches
     assert validation_row(db, batch_id) == expected
+    assert_failed(db, "VALIDATION", "FAILED")
     assert not relation_exists(db, partition_name(DAY))
     with pytest.raises(ValueError, match="Staging"):
         pipeline.transfer(source_cursor([]), db, DAY)
@@ -195,11 +212,13 @@ def test_no_monitoring_row(db):
 
 
 def test_second_batch_failure(db, caplog):
+    caplog.set_level("INFO")
     before = row_counts(db)
     rows = make_rows(20)
     metrics = []
     with pytest.raises(UniqueViolation):
         pipeline.transfer(source_cursor(rows + [make_rows(21)[20], rows[0]]), db, DAY, metrics.append)
+    assert_failed(db, "LOAD")
     assert [m.row_count for m in metrics] == [20]
     assert any(record.levelname == "ERROR" and "Batch 2/2 | COPY PostgreSQL gagal" in record.message
                and "UniqueViolation" in record.message for record in caplog.records)
@@ -226,6 +245,7 @@ def test_missing_parent_fails_at_attach(db, monkeypatch):
     monkeypatch.setattr(pipeline, "insert_details", insert_orphan)
     with pytest.raises(ForeignKeyViolation):
         pipeline.transfer(source_cursor(make_rows(2)), db, DAY)
+    assert_failed(db, "ATTACH_PARTITION", "SUCCESS", "FAILED")
     assert relation_exists(db, "staging_trans_gadai")
     assert not relation_exists(db, partition_name(DAY))
     assert row_counts(db) == (before[0] + 1, before[1])
@@ -280,7 +300,8 @@ def test_extract_failure(db, monkeypatch):
            FROM etl_monitoring.batch_runs WHERE id = %s""", (run_id,)
     ).fetchone()
     assert result[:2] == ("FAILED", 0)
-    assert "extract gagal" in result[2]
+    assert result[2] == "RuntimeError"
+    assert_failed(db, "EXTRACT")
     assert result[3] >= 0 and result[4] > 0
 
 
@@ -301,3 +322,46 @@ def test_retry_status_without_copy(db, monkeypatch):
     assert matches
     assert len(calls) == 2 and calls[0] == calls[1]
     copy.assert_called_once()
+
+def assert_failed(db, stage, validation=None, partition=None):
+    assert db.execute("""
+        SELECT status,current_stage,validation_status,partition_status,
+               error_message IS NOT NULL,finished_at >= started_at
+        FROM etl_monitoring.monitoring ORDER BY id DESC LIMIT 1
+    """).fetchone() == ("FAILED", stage, validation, partition, True, True)
+
+
+def test_aggregation_failed(db):
+    source = source_cursor([])
+    source.execute.side_effect = RuntimeError("password=secret")
+    with pytest.raises(RuntimeError):
+        pipeline.transfer(source, db, DAY)
+    assert_failed(db, "SOURCE_AGGREGATION")
+    assert db.execute("""
+        SELECT error_message, total_batches FROM etl_monitoring.monitoring ORDER BY id DESC LIMIT 1
+    """).fetchone() == ("RuntimeError", None)
+
+
+def test_staging_failure(db):
+    create_staging(db, DAY)
+    with pytest.raises(ValueError, match="Staging"):
+        pipeline.transfer(source_cursor([]), db, DAY)
+    assert_failed(db, "PREPARE_STAGING")
+
+
+def test_second_extract_failure(db):
+    source = source_cursor(make_rows(21))
+    source.fetchmany.side_effect = [make_rows(20), TimeoutError()]
+    with pytest.raises(TimeoutError):
+        pipeline.transfer(source, db, DAY)
+    assert_failed(db, "EXTRACT")
+    assert db.execute("""
+        SELECT status, current_stage, row_count, extract_duration_seconds IS NOT NULL,
+               load_memory_mb IS NULL, transaction_duration_seconds IS NULL
+        FROM etl_monitoring.batch_runs
+        WHERE monitoring_id = (SELECT max(id) FROM etl_monitoring.monitoring)
+        ORDER BY batch_number
+    """).fetchall() == [
+        ("SUCCESS", "COMPLETED", 20, True, False, False),
+        ("FAILED", "EXTRACT", 0, True, True, True),
+    ]

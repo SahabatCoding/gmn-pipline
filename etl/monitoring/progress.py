@@ -13,7 +13,7 @@ def number(value):
 
 
 @contextmanager
-def stage(logger, name, batch="", *, totals=None, result="selesai"):
+def stage(logger, name, batch="", *, totals=None, timings=None, result="selesai"):
     """Ukur blok with dan tambahkan durasinya ke totals jika tahap berhasil.
 
     Jika terjadi kesalahan, catat jenisnya lalu teruskan ke pemanggil
@@ -24,13 +24,18 @@ def stage(logger, name, batch="", *, totals=None, result="selesai"):
     start = perf_counter()
     try:
         yield
-    except Exception as error:
+    except BaseException as error:
+        elapsed = perf_counter() - start
+        if timings is not None:
+            timings[name] = elapsed
         # Pesan asli database dapat memuat rincian koneksi atau isi transaksi.
-        logger.error("%s gagal setelah %s | %s", label, seconds(perf_counter() - start),
+        logger.error("%s gagal setelah %s | %s", label, seconds(elapsed),
                      type(error).__name__)
         raise
     else:
         elapsed = perf_counter() - start
+        if timings is not None:
+            timings[name] = elapsed
         if totals is not None:
             totals[name] = totals.get(name, 0) + elapsed
         logger.info("%s %s dalam %s", label, result, seconds(elapsed))

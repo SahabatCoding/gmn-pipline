@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS etl_monitoring.monitoring (
     count_difference BIGINT,
     sum_difference NUMERIC,
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE TABLE IF NOT EXISTS etl_monitoring.batch_runs (
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS etl_monitoring.batch_runs (
     status VARCHAR(20) NOT NULL DEFAULT 'RUNNING'
         CHECK (status IN ('RUNNING', 'SUCCESS', 'FAILED')),
     error_message TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (monitoring_id, batch_number)
 );
 
@@ -42,6 +42,45 @@ ALTER TABLE etl_monitoring.monitoring
 
 CREATE UNIQUE INDEX IF NOT EXISTS monitoring_batch_id_uidx
     ON etl_monitoring.monitoring (batch_id);
+
+-- Kolom tambahan dibiarkan NULL untuk riwayat yang belum diukur.
+ALTER TABLE etl_monitoring.monitoring
+    ALTER COLUMN created_at SET DEFAULT clock_timestamp(),
+    ADD COLUMN IF NOT EXISTS run_type VARCHAR(20) CHECK (run_type IN ('TRANSFER','SOURCE_ONLY')),
+    ADD COLUMN IF NOT EXISTS as_of_date DATE,
+    ADD COLUMN IF NOT EXISTS source_table VARCHAR(150),
+    ADD COLUMN IF NOT EXISTS destination_table VARCHAR(150),
+    ADD COLUMN IF NOT EXISTS batch_size INTEGER CHECK (batch_size > 0),
+    ADD COLUMN IF NOT EXISTS total_batches INTEGER CHECK (total_batches >= 0),
+    ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS duration_seconds NUMERIC(14,3),
+    ADD COLUMN IF NOT EXISTS current_stage VARCHAR(30),
+    ADD COLUMN IF NOT EXISTS validation_status VARCHAR(20) CHECK (validation_status IN ('SUCCESS','FAILED')),
+    ADD COLUMN IF NOT EXISTS partition_status VARCHAR(20) CHECK (partition_status IN ('SUCCESS','FAILED')),
+    ADD COLUMN IF NOT EXISTS error_message TEXT;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint
+                   WHERE conrelid = 'etl_monitoring.monitoring'::regclass
+                     AND conname = 'monitoring_status_check') THEN
+        ALTER TABLE etl_monitoring.monitoring ADD CONSTRAINT monitoring_status_check
+            CHECK (status IN ('PENDING','RUNNING','SUCCESS','FAILED'));
+    END IF;
+END $$;
+
+ALTER TABLE etl_monitoring.batch_runs
+    ALTER COLUMN created_at SET DEFAULT clock_timestamp(),
+    ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS current_stage VARCHAR(30),
+    ADD COLUMN IF NOT EXISTS extract_duration_seconds NUMERIC(12,3),
+    ADD COLUMN IF NOT EXISTS load_duration_seconds NUMERIC(12,3),
+    ADD COLUMN IF NOT EXISTS transaction_duration_seconds NUMERIC(12,3),
+    ADD COLUMN IF NOT EXISTS extract_memory_mb NUMERIC(12,2),
+    ADD COLUMN IF NOT EXISTS load_memory_mb NUMERIC(12,2);
 
 CREATE SCHEMA IF NOT EXISTS bronze_promas;
 

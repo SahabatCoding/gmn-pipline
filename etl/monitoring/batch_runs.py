@@ -3,32 +3,47 @@
 from psycopg import Error
 
 
+def batch_stage(db, run, run_id, stage):
+    """Perbarui kedua tabel dalam lingkup transaksi pemanggil."""
+    with db.transaction():
+        run.set_stage(db, stage)
+        db.execute(
+            "UPDATE etl_monitoring.batch_runs SET current_stage = %s WHERE id = %s",
+            (stage, run_id),
+        )
+
+
 def start_batch(db, monitoring_id, number):
     """Buat catatan RUNNING dan kembalikan ID yang dipakai saat batch selesai."""
     with db.transaction():
         return db.execute(
             """
-            INSERT INTO etl_monitoring.batch_runs (monitoring_id, batch_number)
-            VALUES (%s, %s) RETURNING id
+            INSERT INTO etl_monitoring.batch_runs (monitoring_id, batch_number, started_at, current_stage)
+            VALUES (%s, %s, clock_timestamp(), 'EXTRACT') RETURNING id
             """,
             (monitoring_id, number),
         ).fetchone()[0]
 
 
-def finish_batch(db, run_id, metrics, error=None):
+def finish_batch(db, run_id, metrics, error=None, stage="COMPLETED"):
     """Simpan metrik dan ubah tepat satu batch RUNNING menjadi SUCCESS atau FAILED."""
     with db.transaction():
         result = db.execute(
             """
             UPDATE etl_monitoring.batch_runs
             SET status = %s, row_count = %s, duration_seconds = %s,
-                memory_mb = %s, error_message = %s
+                memory_mb = %s, error_message = %s,
+                current_stage = %s, finished_at = clock_timestamp(),
+                extract_duration_seconds = %s, load_duration_seconds = %s,
+                transaction_duration_seconds = %s, extract_memory_mb = %s, load_memory_mb = %s
             WHERE id = %s AND status = 'RUNNING'
             """,
             (
                 "SUCCESS" if error is None else "FAILED",
                 metrics.row_count, metrics.duration_seconds, metrics.memory_mb,
-                error, run_id,
+                error, stage, metrics.extract_duration_seconds, metrics.load_duration_seconds,
+                metrics.transaction_duration_seconds, metrics.extract_memory_mb,
+                metrics.load_memory_mb, run_id,
             ),
         )
         if result.rowcount != 1:
