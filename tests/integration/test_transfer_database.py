@@ -11,7 +11,7 @@ from etl.extract.snapshot import open_snapshot
 from etl.load.partition import partition_name
 from etl.monitoring.progress import stage
 from etl.monitoring.transfer_runs import safe_error
-from etl.pipelines.transfer import transfer
+from etl.pipelines.transfer import transfer_session
 
 logger = logging.getLogger(__name__)
 
@@ -146,95 +146,114 @@ def test_transfer_database():
     batch_size = get_batch_size(settings)
     start = datetime.now().astimezone()
     with connect_datamart(settings) as db:
-        with stage(logger, "Pemeriksaan awal PostgreSQL"):
-            day = db.execute("SELECT CURRENT_DATE").fetchone()[0]
-            partition = "bronze_promas." + partition_name(day)
-            before = database_state(db, partition)
-        # SELECT awal membuka transaksi luar. Setiap transaksi di transfer() memakai savepoint.
-        batch_id = uuid4()
-        failure = None
-        matches = False
+        path = None
+        released = False
         try:
-            try:
-                preparation = "Koneksi MySQL"
-                with connect_mysql(database_config(settings, "MYSQL")) as mysql:
-                    preparation = "Snapshot MySQL"
-                    source = open_snapshot(mysql)
-                    preparation = "Pembuatan monitoring"
-                    _, matches = transfer(source, db, day, batch_size=batch_size, batch_id=batch_id)
-            except Exception as error:
-                # Ambil bukti sebelum rollback, lalu teruskan kesalahan asli setelah laporan ditutup.
-                failure = error
-            with stage(logger, "Pembacaan hasil transfer"):
-                with db.cursor(row_factory=dict_row) as cursor:
-                    cursor.execute(
-                        "SELECT * FROM etl_monitoring.monitoring WHERE batch_id = %s", (batch_id,)
-                    )
-                    row = cursor.fetchone()
-                    if row is None and failure is not None:
-                        row = dict(id=None, batch_id=batch_id, status="FAILED", current_stage=preparation,
-                                   error_message=safe_error(failure), duration_seconds=None,
-                                   source_count=None, source_sum=None, destination_count=None,
-                                   destination_sum=None, count_difference=None, sum_difference=None)
-                    cursor.execute(
-                        """
-                        SELECT *
-                        FROM etl_monitoring.batch_runs
-                        WHERE monitoring_id = %s ORDER BY batch_number
-                        """,
-                        (row["id"],),
-                    )
-                    batches = cursor.fetchall()
-                attached, rows, total = partition_result(db, partition, batch_id)
-            with stage(logger, "Penulisan laporan"):
-                path = write_report(start, day, row, batches, partition, attached, rows,
-                                    settings["MYSQL_DATABASE"])
+            with transfer_session(db) as run:
+                path, success, failure = exercise_transfer(db, run, settings, batch_size, start)
+            released = True
         finally:
-            with stage(logger, "Rollback"):
-                db.rollback()
-
-        with stage(logger, "Pemeriksaan sisa data uji"):
-            after = database_state(db, partition)
-            remaining = db.execute(
-                """
-                SELECT (SELECT COUNT(*) FROM etl_monitoring.monitoring WHERE batch_id = %s),
-                       (SELECT COUNT(*) FROM bronze_promas.trans_gadai WHERE batch_id = %s),
-                       (SELECT COUNT(*) FROM etl_monitoring.batch_runs WHERE monitoring_id = %s)
-                """,
-                (batch_id, batch_id, row["id"]),
-            ).fetchone()
-            cleaned = before == after and remaining == (0, 0, 0)
-        logger.log(logging.INFO if cleaned else logging.ERROR,
-                   "Pembersihan %s | Sisa monitoring %s, trans_gadai %s, batch_runs %s",
-                   "berhasil" if cleaned else "gagal", *remaining)
-        success = (
-            failure is None and matches and attached
-            and row["status"] == row["validation_status"] == row["partition_status"] == "SUCCESS"
-            and row["current_stage"] == "COMPLETED" and row["finished_at"] >= row["started_at"]
-            and row["total_batches"] == len(batches) and row["batch_size"] == batch_size
-            and rows == sum(batch["row_count"] for batch in batches)
-            and all(
-                batch["monitoring_id"] == row["id"] and batch["batch_number"] == number
-                and batch["status"] == "SUCCESS" and batch["error_message"] is None
-                and batch["current_stage"] == "COMPLETED"
-                and batch["finished_at"] >= batch["started_at"]
-                and 1 <= batch["row_count"] <= batch_size
-                for number, batch in enumerate(batches, 1)
-            )
-            and rows == row["source_count"] == row["destination_count"]
-            and total == row["source_sum"] == row["destination_sum"]
-            and cleaned
-        )
-        with stage(logger, "Penulisan hasil pembersihan"):
-            with path.open("a", encoding="utf-8") as report:
-                report.write("\n## Kondisi database setelah rollback\n\n")
-                report.write("| Objek | Sebelum tes | Sesudah rollback |\n| --- | --- | --- |\n")
-                labels = ("Baris monitoring", "Baris batch_runs", "Baris tabel induk", "Tabel staging", partition)
-                for label, old, new in zip(labels, before, after):
-                    report.write(f"| {label} | {display(old)} | {display(new)} |\n")
-                report.write(f"\nSisa baris UUID uji di monitoring {remaining[0]}, di tabel induk {remaining[1]}.\n")
-                report.write(f"\nSisa baris batch_runs untuk monitoring_id {row['id']} — {remaining[2]}.\n")
-                report.write(f"\n**Hasil transfer dan pembersihan — {'PASS' if success else 'FAIL'}**\n")
+            if path is not None:
+                with path.open("a", encoding="utf-8") as report:
+                    report.write("\n## Advisory lock trans_gadai\n\n")
+                    report.write("- Pengambilan lock berhasil sebelum membuka MySQL.\n")
+                    result = "berhasil" if released else "gagal"
+                    report.write(f"- Pelepasan lock setelah pemeriksaan sisa data {result}.\n")
+                    outcome = "PASS" if success and released else "FAIL"
+                    report.write(f"\n**Hasil transfer dan pembersihan - {outcome}**\n")
         if failure is not None:
             raise failure
         assert success, f"Periksa hasil transfer dan rollback di {path}"
+
+
+def exercise_transfer(db, run, settings, batch_size, start):
+    """Jaga lock selama pengambilan bukti, rollback, dan pemeriksaan sisa data."""
+    with stage(logger, "Pemeriksaan awal PostgreSQL"):
+        day = db.execute("SELECT CURRENT_DATE").fetchone()[0]
+        partition = "bronze_promas." + partition_name(day)
+        before = database_state(db, partition)
+    # SELECT awal membuka transaksi luar. Setiap transaksi di transfer() memakai savepoint.
+    batch_id = uuid4()
+    failure = None
+    matches = False
+    try:
+        try:
+            preparation = "Koneksi MySQL"
+            with connect_mysql(database_config(settings, "MYSQL")) as mysql:
+                preparation = "Snapshot MySQL"
+                source = open_snapshot(mysql)
+                preparation = "Pembuatan monitoring"
+                _, matches = run(source, day, batch_size=batch_size, batch_id=batch_id)
+        except Exception as error:
+            # Ambil bukti sebelum rollback, lalu teruskan kesalahan asli setelah laporan ditutup.
+            failure = error
+        with stage(logger, "Pembacaan hasil transfer"):
+            with db.cursor(row_factory=dict_row) as cursor:
+                cursor.execute(
+                    "SELECT * FROM etl_monitoring.monitoring WHERE batch_id = %s", (batch_id,)
+                )
+                row = cursor.fetchone()
+                if row is None and failure is not None:
+                    row = dict(id=None, batch_id=batch_id, status="FAILED", current_stage=preparation,
+                               error_message=safe_error(failure), duration_seconds=None,
+                               source_count=None, source_sum=None, destination_count=None,
+                               destination_sum=None, count_difference=None, sum_difference=None)
+                cursor.execute(
+                    """
+                    SELECT *
+                    FROM etl_monitoring.batch_runs
+                    WHERE monitoring_id = %s ORDER BY batch_number
+                    """,
+                    (row["id"],),
+                )
+                batches = cursor.fetchall()
+            attached, rows, total = partition_result(db, partition, batch_id)
+        with stage(logger, "Penulisan laporan"):
+            path = write_report(start, day, row, batches, partition, attached, rows,
+                                settings["MYSQL_DATABASE"])
+    finally:
+        with stage(logger, "Rollback"):
+            db.rollback()
+
+    with stage(logger, "Pemeriksaan sisa data uji"):
+        after = database_state(db, partition)
+        remaining = db.execute(
+            """
+            SELECT (SELECT COUNT(*) FROM etl_monitoring.monitoring WHERE batch_id = %s),
+                   (SELECT COUNT(*) FROM bronze_promas.trans_gadai WHERE batch_id = %s),
+                   (SELECT COUNT(*) FROM etl_monitoring.batch_runs WHERE monitoring_id = %s)
+            """,
+            (batch_id, batch_id, row["id"]),
+        ).fetchone()
+        cleaned = before == after and remaining == (0, 0, 0)
+    logger.log(logging.INFO if cleaned else logging.ERROR,
+               "Pembersihan %s | Sisa monitoring %s, trans_gadai %s, batch_runs %s",
+               "berhasil" if cleaned else "gagal", *remaining)
+    success = (
+        failure is None and matches and attached
+        and row["status"] == row["validation_status"] == row["partition_status"] == "SUCCESS"
+        and row["current_stage"] == "COMPLETED" and row["finished_at"] >= row["started_at"]
+        and row["total_batches"] == len(batches) and row["batch_size"] == batch_size
+        and rows == sum(batch["row_count"] for batch in batches)
+        and all(
+            batch["monitoring_id"] == row["id"] and batch["batch_number"] == number
+            and batch["status"] == "SUCCESS" and batch["error_message"] is None
+            and batch["current_stage"] == "COMPLETED"
+            and batch["finished_at"] >= batch["started_at"]
+            and 1 <= batch["row_count"] <= batch_size
+            for number, batch in enumerate(batches, 1)
+        )
+        and rows == row["source_count"] == row["destination_count"]
+        and total == row["source_sum"] == row["destination_sum"]
+        and cleaned
+    )
+    with stage(logger, "Penulisan hasil pembersihan"):
+        with path.open("a", encoding="utf-8") as report:
+            report.write("\n## Kondisi database setelah rollback\n\n")
+            report.write("| Objek | Sebelum tes | Sesudah rollback |\n| --- | --- | --- |\n")
+            labels = ("Baris monitoring", "Baris batch_runs", "Baris tabel induk", "Tabel staging", partition)
+            for label, old, new in zip(labels, before, after):
+                report.write(f"| {label} | {display(old)} | {display(new)} |\n")
+            report.write(f"\nSisa baris UUID uji di monitoring {remaining[0]}, di tabel induk {remaining[1]}.\n")
+            report.write(f"\nSisa baris batch_runs untuk monitoring_id {row['id']} — {remaining[2]}.\n")
+    return path, success, failure

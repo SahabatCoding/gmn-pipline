@@ -63,7 +63,9 @@ def test_custom_batch_size(monkeypatch, caplog):
     monkeypatch.setattr(pipeline, "monitor_run", Mock(return_value=nullcontext(Run(1, uuid4()))))
     monkeypatch.setattr(pipeline, "validate_staging", Mock(return_value=True))
     metrics = []
-    pipeline.transfer(source, MagicMock(), DAY, metrics.append, batch_size=3)
+    db = MagicMock()
+    db.closed = False
+    pipeline.transfer(source, db, DAY, metrics.append, batch_size=3)
     assert [item.row_count for item in metrics] == [3, 3, 1]
     assert [c.args[0] for c in source.fetchmany.call_args_list] == [3, 3, 3]
     assert [c.args[2] for c in start.call_args_list] == [1, 2, 3]

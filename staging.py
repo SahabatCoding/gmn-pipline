@@ -6,11 +6,12 @@ from datetime import date
 import mysql.connector
 import psycopg
 
+from etl.core.advisory_lock import TransferBusy
 from etl.core.config import database_config, get_batch_size, load_settings
 from etl.core.connections import connect_datamart, connect_mysql
 from etl.core.logger import configure_logging
 from etl.extract.snapshot import open_snapshot
-from etl.pipelines.transfer import transfer
+from etl.pipelines.transfer import transfer_session
 
 
 def main():
@@ -26,10 +27,12 @@ def main():
     settings = load_settings()
     try:
         batch_size = get_batch_size(settings)
-        with connect_mysql(database_config(settings, "MYSQL")) as mysql:
-            source = open_snapshot(mysql)
-            with connect_datamart(settings) as db:
-                batch_id, matches = transfer(source, db, day, batch_size=batch_size)
+        with connect_datamart(settings) as db, transfer_session(db) as run:
+            with connect_mysql(database_config(settings, "MYSQL")) as mysql_db:
+                source = open_snapshot(mysql_db)
+                batch_id, matches = run(source, day, batch_size=batch_size)
+    except TransferBusy:
+        return 2
     except (ValueError, RuntimeError) as error:
         print(f"Transfer gagal: {error}")
         return 1
