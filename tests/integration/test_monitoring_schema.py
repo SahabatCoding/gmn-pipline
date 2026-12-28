@@ -1,47 +1,10 @@
 """Uji migrasi dan visibilitas commit hanya pada database sementara milik tes."""
 
-from pathlib import Path
-from uuid import uuid4
-
 import psycopg
 import pytest
-from psycopg import sql
 
-from etl.core.config import database_config, load_settings
-from etl.core.connections import connect_datamart
 from etl.pipelines.transfer import transfer
-from tests.helpers import DAY, make_rows, source_cursor
-
-
-@pytest.fixture
-def isolated():
-    name = "gmn_test_" + uuid4().hex
-    options = database_config(load_settings(), "POSTGRES")
-    with connect_datamart(load_settings()) as admin:
-        admin.autocommit = True
-        allowed = admin.execute(
-            "SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user"
-        ).fetchone()[0]
-        if not allowed:
-            pytest.skip("Uji terisolasi memerlukan hak CREATEDB")
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        try:
-            options.pop("database")
-            options["dbname"] = name
-            with psycopg.connect(**options) as db, psycopg.connect(**options) as other:
-                other.autocommit = True
-                yield db, other
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
-
-
-SCHEMA = (Path(__file__).parents[2] / "sql/schema.sql").read_text(encoding="utf-8")
-
-
-def apply_schema(db):
-    db.autocommit = True
-    db.execute(SCHEMA)
-    db.autocommit = False
+from tests.helpers import DAY, apply_schema, make_rows, source_cursor
 
 
 def test_upgrade(isolated):

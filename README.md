@@ -70,6 +70,20 @@ Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kol
 
 Jalankan kembali `sql/schema.sql` pada database lama untuk menambahkan kolom monitoring. Nilai historis yang belum pernah diukur tetap `NULL`. Dua tes skema membuat database PostgreSQL sementara dengan nama acak lalu menghapusnya setelah tes. Jika pengguna tidak memiliki hak `CREATEDB`, pytest melewati kedua tes tersebut.
 
+## Tahap 4 - Advisory Lock transfer
+
+Setiap transfer `trans_gadai` mencoba mengambil advisory lock PostgreSQL tingkat sesi dengan ID `1001` sebelum membuka MySQL. Semua tanggal memakai lock yang sama karena menggunakan satu tabel staging. Jalankan transfer melalui `staging.py`. Monitoring mandiri `monitoring.py` tetap dapat berjalan bersamaan.
+
+| Kode keluar | Hasil |
+| --- | --- |
+| 0 | Transfer berhasil |
+| 1 | Kesalahan teknis atau validasi berbeda |
+| 2 | Transfer lain memegang lock. Proses langsung berhenti tanpa membuka MySQL atau menulis data. |
+
+Lock tetap dipegang selama transaksi batch dan dilepaskan pada sesi yang sama setelah status akhir dicatat. Saat tes transfer langsung, lock juga melindungi rollback dan pemeriksaan sisa data. Laporan mencatat hasil pelepasannya.
+
+Jalankan `python -m pytest -v tests/integration/test_advisory_lock.py` untuk menguji dua sesi pada database sementara. Tes ini memerlukan hak `CREATEDB` dan akan dilewati jika hak tersebut tidak tersedia.
+
 ## Transfer harian ke partisi PostgreSQL
 
 Jalankan [sql/schema.sql](sql/schema.sql) di `datamart_dev` untuk menyiapkan tabel induk sebelum transfer atau tes integrasi. Jalankan perintah berikut satu kali untuk tanggal data yang diinginkan.

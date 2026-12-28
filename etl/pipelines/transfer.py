@@ -1,13 +1,14 @@
 """Koordinasikan pembacaan snapshot, pemuatan per batch, validasi, dan pemasangan partisi."""
 
 import logging
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from time import perf_counter
 
 import psutil
 from psycopg.pq import TransactionStatus
 
+from etl.core.advisory_lock import advisory_lock
 from etl.core.config import DEFAULT_BATCH_SIZE
 from etl.extract.aggregates import read_aggregates
 from etl.extract.reader import read_batch, select_details
@@ -90,7 +91,20 @@ def load_batches(source, db, run, day, row_count,
         yield metrics
 
 
+@contextmanager
+def transfer_session(db):
+    """Ambil lock sebelum membuka MySQL. Pemanggil menentukan kapan pemeriksaan uji selesai."""
+    with advisory_lock(db):
+        yield partial(_transfer, db)
+
+
 def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, batch_id=None):
+    """Lindungi juga pemanggil yang sudah memiliki cursor sumber."""
+    with transfer_session(db) as run:
+        return run(source, day, on_batch, batch_size=batch_size, batch_id=batch_id)
+
+
+def _transfer(db, source, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, batch_id=None):
     """Muat satu snapshot dan kembalikan UUID transfer serta hasil validasi.
 
     source adalah cursor MySQL dan db adalah koneksi PostgreSQL. Jika diberikan,
