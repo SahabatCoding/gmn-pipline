@@ -63,7 +63,7 @@ def test_custom_batch_size(monkeypatch, caplog):
     for name in ("create_staging", "insert_details", "mark_success", "save_final_metrics", "attach_partition"):
         monkeypatch.setattr(pipeline, name, Mock())
     monkeypatch.setattr(pipeline, "monitor_run", Mock(return_value=nullcontext(Run(1, uuid4()))))
-    monkeypatch.setattr(pipeline, "validate_staging", Mock(return_value=True))
+    monkeypatch.setattr(pipeline, "finalize", Mock(return_value=True))
     metrics = []
     db = MagicMock()
     db.closed = False

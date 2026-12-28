@@ -95,6 +95,23 @@ def write_report(start, day, row, batches, partition, attached, rows, source_nam
         "",
     ])
     lines.extend(batch_summary(row, batches))
+    expected = row.get("total_batches")
+    valid_batches = (
+        expected == len(batches)
+        and all(b["batch_number"] == n and b["status"] == "SUCCESS"
+                for n, b in enumerate(batches, 1))
+        and sum(b["row_count"] for b in batches) == row["source_count"]
+    )
+    lines.extend([
+        "",
+        "### Finalisasi transfer",
+        "",
+        "| Batch aktual / rencana | Pemeriksaan batch | Validasi | Partisi | Status akhir | Tahap |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| {len(batches)} / {display(expected)} | {'PASS' if valid_batches else 'FAIL'} | "
+        f"{display(row.get('validation_status'))} | {display(row.get('partition_status'))} | "
+        f"{row['status']} | {row['current_stage']} |",
+    ])
     lines.extend(["", "### Konsistensi batch sebelum pemasangan partisi", ""])
     if balance is None:
         lines.append("Staging untuk transfer ini belum tersedia.")

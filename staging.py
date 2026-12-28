@@ -41,7 +41,7 @@ def main():
         return 1
 
     if not matches:
-        print(f"Batch {batch_id}: agregat berbeda. Periksa staging dan monitoring.")
+        print(f"Batch {batch_id}: validasi gagal. Periksa batch, staging, dan monitoring.")
         return 1
     print(f"Batch {batch_id}: partisi {day} berhasil dipasang.")
     return 0
