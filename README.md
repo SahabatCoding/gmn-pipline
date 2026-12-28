@@ -96,7 +96,17 @@ Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQ
 
 Atur jumlah maksimum baris per batch di `.env`, misalnya `BATCH_SIZE=1000`. Nilainya harus berupa bilangan bulat positif. Jika pengaturan ini tidak ada, transfer memakai 20 baris per batch. Perubahan berlaku saat perintah berikutnya dijalankan. Batch terakhir dapat berisi lebih sedikit baris.
 
-Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
+### Tahap 5 - Transaksi atomik per batch
+
+Python menyimpan `RUNNING` sebelum extract. Dalam satu transaksi PostgreSQL, Python melakukan COPY ke staging dan memperbarui tepat satu batch menjadi `SUCCESS` beserta jumlah baris aktual dan metrik extract serta load. Progres baru bertambah setelah COMMIT atau pelepasan SAVEPOINT pada tes. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
+
+Jika transaksi dibatalkan, data batch dan pembaruan SUCCESS ikut dibatalkan. Setelah rollback terkonfirmasi, aplikasi mencatat FAILED dengan nol baris. Jika hasil COMMIT atau rollback tidak dapat dipastikan, transfer berhenti tanpa memaksakan status batch. Batch sebelumnya tetap tersimpan.
+
+Durasi transaksi, durasi keseluruhan batch, RSS akhir dan waktu selesai diisi setelah COMMIT. Kegagalan pembaruan ini menghasilkan peringatan. Kolom yang belum terisi dapat bernilai NULL meskipun batch sudah SUCCESS.
+
+Jalankan `python -m pytest -v tests/integration/test_atomic_batch.py` untuk menguji visibilitas COMMIT dari dua sesi PostgreSQL pada database sementara (memerlukan hak `CREATEDB`). Laporan `report/*_atomic_batch.md` membandingkan jumlah baris staging untuk UUID transfer dengan total baris batch SUCCESS untuk monitoring yang sama. Tes transfer langsung menyertakan perbandingan tersebut sebelum pemasangan partisi.
+
+### Membaca hasil transfer
 
 Untuk `run_type=TRANSFER`, lihat `current_stage` dan `updated_at` di monitoring untuk mengetahui tahap terakhir. Status `SUCCESS` diberikan setelah validasi cocok dan partisi berhasil dipasang. Jika gagal, periksa `error_message`, `validation_status`, dan `partition_status`. Nilai hasil yang masih `NULL` berarti tahap tersebut belum dijalankan atau tidak berlaku.
 
@@ -122,6 +132,6 @@ Setelah batch terakhir, proses membandingkan `COUNT(*)` dan `SUM(nilaiPinjaman)`
 - Jika cocok, staging menjadi partisi `bronze_promas.trans_gadai_YYYYMMDD`. Sumber kosong menghasilkan partisi kosong tanpa pengukuran batch.
 - Jika berbeda, perintah mengembalikan kode keluar 1 dan menyimpan `bronze_promas.staging_trans_gadai` untuk diperiksa bersama baris monitoring berdasarkan UUID yang ditampilkan.
 - Jika staging masih ada atau tanggal sudah memiliki partisi, transfer berhenti.
-- Jika pembacaan atau COPY gagal, batch tersebut tercatat `FAILED` dengan pesan kesalahan dan 0 baris. Batch sebelumnya tetap tersimpan di staging. Periksa hasilnya sebelum menjalankan ulang transfer.
+- Jika pembacaan gagal atau COPY berhasil di-rollback, batch tersebut tercatat `FAILED` dengan pesan kesalahan dan 0 baris. Batch sebelumnya tetap tersimpan di staging. Periksa hasilnya sebelum menjalankan ulang transfer.
 
 Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/integration/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.

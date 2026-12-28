@@ -27,3 +27,17 @@ def apply_schema(db):
     db.autocommit = True
     db.execute(SCHEMA)
     db.autocommit = False
+
+
+def batch_balance(db, batch_id):
+    """Baca staging dan batch SUCCESS milik satu transfer dalam satu snapshot."""
+    return db.execute(
+        """
+        SELECT (SELECT COUNT(*) FROM bronze_promas.staging_trans_gadai WHERE batch_id = %s),
+               COALESCE(SUM(b.row_count), 0)
+        FROM etl_monitoring.batch_runs b
+        JOIN etl_monitoring.monitoring m ON m.id = b.monitoring_id
+        WHERE m.batch_id = %s AND b.status = 'SUCCESS'
+        """,
+        (batch_id, batch_id),
+    ).fetchone()
