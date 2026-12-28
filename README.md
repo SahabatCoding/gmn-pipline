@@ -66,7 +66,9 @@ Atur `MYSQL_DATABASE` di `.env` ke database yang berisi tabel `trans_gadai` dan 
 
 Jalankan `python -m pytest -v` dengan kedua server aktif. Tes integrasi membaca agregat dari MySQL, memeriksa hasil insert di PostgreSQL, lalu menjalankan `ROLLBACK` dan memastikan ID uji sudah tidak ditemukan. Nomor urut ID dapat melompat setelah pengujian.
 
-Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kolom `source_count` berisi `COUNT(*)` dan `source_sum` berisi `SUM(nilaiPinjaman)`. Status awalnya `PENDING`.
+Untuk menyimpan satu baris secara permanen, jalankan `python monitoring.py`. Kolom `source_count` berisi `COUNT(*)` dan `source_sum` berisi `SUM(nilaiPinjaman)`. Eksekusi mandiri memakai `run_type=SOURCE_ONLY`. Catatan berstatus `RUNNING` sebelum agregasi, lalu `SUCCESS` atau `FAILED`. Eksekusi ini tidak membuat batch atau partisi.
+
+Jalankan kembali `sql/schema.sql` pada database lama untuk menambahkan kolom monitoring. Nilai historis yang belum pernah diukur tetap `NULL`. Dua tes skema membuat database PostgreSQL sementara dengan nama acak lalu menghapusnya setelah tes. Jika pengguna tidak memiliki hak `CREATEDB`, pytest melewati kedua tes tersebut.
 
 ## Transfer harian ke partisi PostgreSQL
 
@@ -81,6 +83,25 @@ Tanggal tersebut menjadi label seluruh isi `trans_gadai` dari satu snapshot MySQ
 Atur jumlah maksimum baris per batch di `.env`, misalnya `BATCH_SIZE=1000`. Nilainya harus berupa bilangan bulat positif. Jika pengaturan ini tidak ada, transfer memakai 20 baris per batch. Perubahan berlaku saat perintah berikutnya dijalankan. Batch terakhir dapat berisi lebih sedikit baris.
 
 Python mencatat `RUNNING`, membaca data, lalu menjalankan `COPY FROM STDIN` dan commit. Setelah itu, Python mengisi jumlah baris, durasi dalam detik, RSS proses dalam MiB (`memory_mb`), serta status `SUCCESS`. Nomor batch dimulai dari 1. Jumlah batch mengikuti `COUNT(*)` agar baris dengan `noSbg` kosong tetap terbaca.
+
+Untuk `run_type=TRANSFER`, lihat `current_stage` dan `updated_at` di monitoring untuk mengetahui tahap terakhir. Status `SUCCESS` diberikan setelah validasi cocok dan partisi berhasil dipasang. Jika gagal, periksa `error_message`, `validation_status`, dan `partition_status`. Nilai hasil yang masih `NULL` berarti tahap tersebut belum dijalankan atau tidak berlaku.
+
+Durasi batch mencakup seluruh waktu dari awal pembacaan sampai transaksi batch selesai. Metrik extract mencakup SELECT detail pada batch pertama. Durasi COPY dan penyelesaian transaksi diukur terpisah. Kolom RAM menunjukkan RSS sesaat dalam MiB setelah extract, setelah COPY, dan di akhir batch. Durasi transfer juga mencakup agregasi, penyiapan staging, validasi, dan pemasangan partisi.
+
+Saat transfer normal, sesi PostgreSQL lain dapat membaca progres yang sudah tersimpan. Saat pengujian dengan transaksi luar, gunakan log terminal dan laporan karena perubahan di dalam savepoint belum terlihat dari sesi lain.
+
+```sql
+SELECT m.id, m.as_of_date, m.status, m.current_stage, m.total_batches,
+       COUNT(*) FILTER (WHERE b.status = 'SUCCESS') AS batch_selesai,
+       COALESCE(SUM(b.row_count) FILTER (WHERE b.status = 'SUCCESS'), 0) AS baris_selesai,
+       ROUND(100.0 * COALESCE(SUM(b.row_count) FILTER (WHERE b.status = 'SUCCESS'), 0)
+             / NULLIF(m.source_count, 0), 2) AS persen
+FROM etl_monitoring.monitoring m
+LEFT JOIN etl_monitoring.batch_runs b ON b.monitoring_id = m.id
+WHERE m.run_type = 'TRANSFER'
+GROUP BY m.id
+ORDER BY m.id DESC LIMIT 10;
+```
 
 Setelah batch terakhir, proses membandingkan `COUNT(*)` dan `SUM(nilaiPinjaman)` dengan agregat staging. Hasil dan selisih disimpan di `etl_monitoring.monitoring`.
 

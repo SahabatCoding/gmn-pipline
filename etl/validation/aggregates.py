@@ -13,7 +13,8 @@ def validate_staging(db, batch_id):
             FROM bronze_promas.staging_trans_gadai
         )
         UPDATE etl_monitoring.monitoring AS m
-        SET destination_count = totals.n,
+        SET updated_at = clock_timestamp(),
+            destination_count = totals.n,
             destination_sum = totals.total,
             count_difference = m.source_count - totals.n,
             sum_difference = m.source_sum - totals.total

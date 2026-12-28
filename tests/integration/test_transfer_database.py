@@ -1,4 +1,5 @@
 import logging
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from etl.core.connections import connect_datamart, connect_mysql
 from etl.extract.snapshot import open_snapshot
 from etl.load.partition import partition_name
 from etl.monitoring.progress import stage
+from etl.monitoring.transfer_runs import safe_error
 from etl.pipelines.transfer import transfer
 
 logger = logging.getLogger(__name__)
@@ -50,7 +52,7 @@ def display(value):
     return str(value).replace("|", r"\|").replace("\n", "<br>")
 
 
-def write_report(start, day, row, batches, partition, attached, rows):
+def write_report(start, day, row, batches, partition, attached, rows, source_name):
     directory = Path(__file__).resolve().parents[2] / "report"
     directory.mkdir(exist_ok=True)
     path = directory / f"{start:%Y%m%d_%H%M%S_%f}_transfer_trans_gadai.md"
@@ -63,7 +65,7 @@ def write_report(start, day, row, batches, partition, attached, rows):
         "",
         "## Perbandingan agregat",
         "",
-        "Sumber MySQL `trans_gadai` dan tujuan PostgreSQL "
+        f"Sumber MySQL `{source_name}.trans_gadai` dan tujuan PostgreSQL "
         "`datamart_dev.bronze_promas.staging_trans_gadai` sebelum pemasangan partisi.",
         "",
         "| Metrik | MySQL | PostgreSQL | Selisih sumber − tujuan |",
@@ -76,22 +78,23 @@ def write_report(start, day, row, batches, partition, attached, rows):
         )
     lines.extend([
         "",
-        "## Baris aktual etl_monitoring.monitoring",
+        "## Baris aktual etl_monitoring.monitoring" if row["id"] is not None
+        else "## Gagal sebelum baris monitoring tersedia",
         "",
-        "| " + " | ".join(row) + " |",
-        "| " + " | ".join(["---"] * len(row)) + " |",
-        "| " + " | ".join(map(display, row.values())) + " |",
-        "",
-        "Kolom status di atas adalah nilai tersimpan di tabel monitoring.",
+        "| Kolom | Nilai |",
+        "| --- | --- |",
+        *(f"| {key} | {display(value)} |" for key, value in row.items()),
         "",
         "## Hasil aktual etl_monitoring.batch_runs",
         "",
-        "memory_mb adalah RSS proses Python dalam MiB. Durasi mencakup extract dan COPY "
-        "hingga transaksi batch selesai. Tes ini menggunakan savepoint di dalam transaksi uji.",
+        "RSS proses Python dalam MiB diukur setelah extract, setelah COPY, dan di akhir batch. "
+        "Tes ini menggunakan SAVEPOINT di dalam transaksi uji.",
         "",
-        "| id | monitoring_id | batch_number | row_count | duration_seconds | memory_mb | status | error_message | created_at |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |",
     ])
+    lines.extend(batch_summary(row, batches))
+    if batches:
+        lines.extend(["", "| " + " | ".join(batches[0]) + " |",
+                      "| " + " | ".join(["---"] * len(batches[0])) + " |"])
     for batch in batches:
         lines.append("| " + " | ".join(map(display, batch.values())) + " |")
     lines.extend([
@@ -108,6 +111,36 @@ def write_report(start, day, row, batches, partition, attached, rows):
     return path
 
 
+def batch_summary(row, batches):
+    counts = {status: sum(b["status"] == status for b in batches)
+              for status in ("SUCCESS", "RUNNING", "FAILED")}
+    loaded = sum(b["row_count"] for b in batches if b["status"] == "SUCCESS")
+    total = row["source_count"]
+    progress = f"{loaded}/{total} ({loaded / total:.2%})" if total else "Tidak berlaku"
+    duration = row["duration_seconds"]
+    rate = f"{loaded / duration:.2f} baris/detik" if duration else "Tidak tersedia"
+    lines = [
+        f"- Progres {progress}",
+        "- " + ", ".join(f"{n} batch {status}" for status, n in counts.items()),
+        f"- Durasi transfer {display(duration)} detik, kecepatan {rate}",
+    ]
+    measured = [b for b in batches if b["duration_seconds"] is not None]
+    if measured:
+        times = [b["duration_seconds"] for b in measured]
+        slow = max(measured, key=lambda b: b["duration_seconds"])
+        parts = {k: slow[k + "_duration_seconds"] for k in ("extract", "load", "transaction")}
+        known = {k: v for k, v in parts.items() if v is not None}
+        lines.extend([
+            f"- Akumulasi durasi batch {sum(times)} detik, minimum {min(times)}, "
+            f"maksimum {max(times)}, rata-rata {sum(times)/len(times):.3f} detik",
+            f"- Batch terlama #{slow['batch_number']} ({max(times)} detik)",
+            "- " + ", ".join(f"{k} {display(v)} detik" for k, v in parts.items()),
+        ])
+        if known:
+            lines.append(f"- Tahap terlama pada batch tersebut {max(known, key=known.get)}")
+    return lines
+
+
 def test_transfer_database():
     settings = load_settings()
     batch_size = get_batch_size(settings)
@@ -118,20 +151,34 @@ def test_transfer_database():
             partition = "bronze_promas." + partition_name(day)
             before = database_state(db, partition)
         # SELECT awal membuka transaksi luar. Setiap transaksi di transfer() memakai savepoint.
+        batch_id = uuid4()
+        failure = None
+        matches = False
         try:
-            with connect_mysql(database_config(settings, "MYSQL")) as mysql:
-                source = open_snapshot(mysql)
-                batch_id, matches = transfer(source, db, day, batch_size=batch_size)
+            try:
+                preparation = "Koneksi MySQL"
+                with connect_mysql(database_config(settings, "MYSQL")) as mysql:
+                    preparation = "Snapshot MySQL"
+                    source = open_snapshot(mysql)
+                    preparation = "Pembuatan monitoring"
+                    _, matches = transfer(source, db, day, batch_size=batch_size, batch_id=batch_id)
+            except Exception as error:
+                # Ambil bukti sebelum rollback, lalu teruskan kesalahan asli setelah laporan ditutup.
+                failure = error
             with stage(logger, "Pembacaan hasil transfer"):
                 with db.cursor(row_factory=dict_row) as cursor:
                     cursor.execute(
                         "SELECT * FROM etl_monitoring.monitoring WHERE batch_id = %s", (batch_id,)
                     )
                     row = cursor.fetchone()
+                    if row is None and failure is not None:
+                        row = dict(id=None, batch_id=batch_id, status="FAILED", current_stage=preparation,
+                                   error_message=safe_error(failure), duration_seconds=None,
+                                   source_count=None, source_sum=None, destination_count=None,
+                                   destination_sum=None, count_difference=None, sum_difference=None)
                     cursor.execute(
                         """
-                        SELECT id, monitoring_id, batch_number, row_count, duration_seconds,
-                               memory_mb, status, error_message, created_at
+                        SELECT *
                         FROM etl_monitoring.batch_runs
                         WHERE monitoring_id = %s ORDER BY batch_number
                         """,
@@ -140,7 +187,8 @@ def test_transfer_database():
                     batches = cursor.fetchall()
                 attached, rows, total = partition_result(db, partition, batch_id)
             with stage(logger, "Penulisan laporan"):
-                path = write_report(start, day, row, batches, partition, attached, rows)
+                path = write_report(start, day, row, batches, partition, attached, rows,
+                                    settings["MYSQL_DATABASE"])
         finally:
             with stage(logger, "Rollback"):
                 db.rollback()
@@ -160,10 +208,16 @@ def test_transfer_database():
                    "Pembersihan %s | Sisa monitoring %s, trans_gadai %s, batch_runs %s",
                    "berhasil" if cleaned else "gagal", *remaining)
         success = (
-            matches and attached and rows == sum(batch["row_count"] for batch in batches)
+            failure is None and matches and attached
+            and row["status"] == row["validation_status"] == row["partition_status"] == "SUCCESS"
+            and row["current_stage"] == "COMPLETED" and row["finished_at"] >= row["started_at"]
+            and row["total_batches"] == len(batches) and row["batch_size"] == batch_size
+            and rows == sum(batch["row_count"] for batch in batches)
             and all(
                 batch["monitoring_id"] == row["id"] and batch["batch_number"] == number
                 and batch["status"] == "SUCCESS" and batch["error_message"] is None
+                and batch["current_stage"] == "COMPLETED"
+                and batch["finished_at"] >= batch["started_at"]
                 and 1 <= batch["row_count"] <= batch_size
                 for number, batch in enumerate(batches, 1)
             )
@@ -181,4 +235,6 @@ def test_transfer_database():
                 report.write(f"\nSisa baris UUID uji di monitoring {remaining[0]}, di tabel induk {remaining[1]}.\n")
                 report.write(f"\nSisa baris batch_runs untuk monitoring_id {row['id']} — {remaining[2]}.\n")
                 report.write(f"\n**Hasil transfer dan pembersihan — {'PASS' if success else 'FAIL'}**\n")
+        if failure is not None:
+            raise failure
         assert success, f"Periksa hasil transfer dan rollback di {path}"
