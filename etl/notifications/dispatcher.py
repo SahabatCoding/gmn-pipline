@@ -6,7 +6,7 @@ from etl.core.config import notification_config
 from etl.core.connections import connect_datamart
 from etl.monitoring.notification_logs import save
 from etl.notifications import email, queue, telegram
-from etl.notifications.formatter import format_message
+from etl.notifications.formatter import format_message, telegram_message
 from etl.notifications.policy import decide
 
 logger = logging.getLogger(__name__)
@@ -50,7 +50,8 @@ def dispatch(settings, state, outcome, reason=""):
             logger.info("Notifikasi dinonaktifkan")
             return
         event = decide(state, outcome, config)
-        message = format_message(state, event, reason) if event else ""
+        formatter = telegram_message if config.channel == "TELEGRAM" else format_message
+        message = formatter(state, event, reason) if event else ""
         with queue.open_queue() as local:
             uid = queue.enqueue(local, state, config, event, message, outcome in ("SUCCESS", "COMPLETE"))
             logger.info("Keputusan %s | %s", event or outcome, uid or "tanpa pesan baru")

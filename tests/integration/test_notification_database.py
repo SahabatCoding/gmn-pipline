@@ -71,7 +71,7 @@ def test_cli(cli, monkeypatch, case, code, event):
     assert "private-token" not in row[2] and row[3] == sender.call_count
     assert row[4] is not None
     if case == "validation":
-        assert "selisih COUNT=0" in row[2] and "489.5" not in row[2]
+        assert "Selisih jumlah baris  0" in row[2] and "489.5" not in row[2]
     results = other.execute("SELECT status FROM etl_monitoring.monitoring ORDER BY id").fetchall()
     assert len(results) == (2 if case in ("retry", "exhausted") else 1)
     assert results[-1][0] == ("SUCCESS" if code == 0 else "FAILED")
