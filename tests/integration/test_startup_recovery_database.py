@@ -22,7 +22,8 @@ def sessions(isolated, monkeypatch):
     first, second = isolated
     apply_schema(first)
     mysql = Mock(side_effect=AssertionError("Startup belum aman"))
-    settings = dict(load_settings(), POSTGRES_DATABASE=second.info.dbname, BATCH_SIZE="20")
+    settings = dict(load_settings(), POSTGRES_DATABASE=second.info.dbname, BATCH_SIZE="20",
+                    ETL_RETRY_ENABLED="false")
     monkeypatch.setattr(sys, "argv", ["staging.py", "--as-of-date", DAY.isoformat()])
     monkeypatch.setattr(staging, "load_settings", lambda: settings)
     monkeypatch.setattr(staging, "connect_datamart", lambda _: nullcontext(second))

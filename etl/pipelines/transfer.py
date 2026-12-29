@@ -187,21 +187,26 @@ def _transfer(db, source, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, 
     """
     if batch_size < 1:
         raise ValueError("BATCH_SIZE harus berupa bilangan bulat positif")
+    with monitor_run(db, day=day, batch_size=batch_size, batch_id=batch_id) as run:
+        return load_snapshot(source, db, day, run, batch_size, on_batch)
+
+
+def load_snapshot(source, db, day, run, batch_size, on_batch=None):
+    """Gunakan monitoring yang sudah dicatat sebelum koneksi sumber dibuka."""
     totals = {}
     timed = partial(stage, logger, totals=totals)
     logger.info("Transfer mulai")
     start = perf_counter()
     try:
-        with monitor_run(db, day=day, batch_size=batch_size, batch_id=batch_id) as run:
-            with timed("MySQL | COUNT dan SUM"):
-                row_count, total = read_aggregates(source)
-            run.source = (row_count, total, batch_size, (row_count + batch_size - 1) // batch_size)
-            _prepare(db, run, day, timed)
-            for metrics in load_batches(source, db, run, day, row_count, batch_size, totals=totals):
-                if on_batch is not None:
-                    on_batch(metrics)
-            matches = finalize(db, run, day, timed)
-            return run.batch_id, matches
+        with timed("MySQL | COUNT dan SUM"):
+            row_count, total = read_aggregates(source)
+        run.source = (row_count, total, batch_size, (row_count + batch_size - 1) // batch_size)
+        _prepare(db, run, day, timed)
+        for metrics in load_batches(source, db, run, day, row_count, batch_size, totals=totals):
+            if on_batch is not None:
+                on_batch(metrics)
+        matches = finalize(db, run, day, timed)
+        return run.batch_id, matches
     finally:
         logger.info("Durasi total transfer | %s", seconds(perf_counter() - start))
         summarize(logger, totals)
@@ -216,8 +221,14 @@ def _prepare(db, run, day, timed):
             run.set_stage(db, "PREPARE_STAGING")
             with timed("Penyiapan staging"), db.transaction():
                 create_staging(db, day)
-                if isinstance(db, TransferSession):
-                    run.staging_oid = staging_oid(db)
+                run.staging_oid = staging_oid(db)
+                recorded = db.execute(
+                    """UPDATE etl_monitoring.monitoring SET staging_oid=%s
+                       WHERE id=%s AND batch_id=%s AND status='RUNNING' AND staging_oid IS NULL""",
+                    (run.staging_oid, run.id, run.batch_id),
+                )
+                if recorded.rowcount != 1 or not run.staging_oid:
+                    raise RuntimeError("Identitas staging gagal disimpan.")
             return
         except Exception as error:
             if not disconnected(db, error):

@@ -165,7 +165,7 @@ Jalankan `python -m pytest -v tests/integration/test_reconnect.py` dengan akun P
 
 ### Tahap 8 - Startup Recovery
 
-Setiap kali `staging.py` dijalankan, Python memeriksa PostgreSQL setelah memperoleh lock 1001 dan sebelum membuka MySQL. Karena semua tanggal memakai staging yang sama, pemeriksaan mencakup transfer RUNNING dari tanggal lain. Monitoring mandiri SOURCE_ONLY diabaikan.
+Setiap kali `staging.py` dijalankan, Python memeriksa PostgreSQL setelah memperoleh lock 1001 dan sebelum membuka MySQL. Karena semua tanggal memakai staging yang sama, pemeriksaan mencakup transfer RUNNING dari tanggal lain. Monitoring mandiri SOURCE_ONLY diabaikan. Tabel berikut menjelaskan perilaku ketika retry otomatis dinonaktifkan.
 
 | Kondisi | Keputusan |
 | --- | --- |
@@ -178,3 +178,38 @@ Setiap kali `staging.py` dijalankan, Python memeriksa PostgreSQL setelah mempero
 Recovery mempertahankan batch SUCCESS dan tidak menjalankan ulang COPY atau memasang partisi. Jika koneksi putus saat COMMIT recovery, proses berhenti. Startup berikutnya memeriksa ulang data PostgreSQL.
 
 Untuk menguji restart, gunakan PostgreSQL uji dengan hak `CREATEDB` dan jalankan `python -m pytest -v tests/unit/test_startup_recovery.py tests/integration/test_startup_recovery_database.py`. Tes menutup sesi sumber gangguan di database sementara dan memeriksa hasilnya dari sesi lain.
+
+### Tahap 9 - Cleanup dan Retry
+
+Sebelum menjalankan versi ini pada database lama, jalankan kembali [sql/schema.sql](sql/schema.sql) di `datamart_dev`. Skrip menambahkan kolom riwayat retry dan indeks unik agar setiap transfer hanya memiliki satu pengganti langsung. Identitas staging lama tidak diisi otomatis.
+
+`staging.py` mencatat monitoring sebelum membuka MySQL. Jika terjadi gangguan sementara, aplikasi memeriksa hasil transaksi terlebih dahulu. Reconnect PostgreSQL tahap 7 tetap mendapat kesempatan menyelesaikan batch di sesi pengganti.
+
+| Variabel opsional di `.env` | Bawaan | Arti |
+| --- | --- | --- |
+| `ETL_RETRY_ENABLED` | `true` | Pilih `false` untuk menghentikan cleanup dan retry otomatis. Pemeriksaan startup tetap berjalan. |
+| `ETL_RETRY_MAX_ATTEMPTS` | `3` | Bilangan bulat positif. Satu transfer awal memiliki maksimal tiga retry penuh secara bawaan. Retry finalisasi memiliki penghitung terpisah dengan batas yang sama. |
+| `ETL_RETRY_INTERVAL_SECONDS` | `60` | Jeda dalam detik sebelum setiap retry. Gunakan bilangan bulat minimal nol. |
+
+**Retry penuh** berlaku saat snapshot sumber hilang atau transaksi parsial gagal sementara. Aplikasi memeriksa status FAILED, lock, tanggal, OID tabel, UUID, dan jumlah baris yang sudah berhasil. Staging kosong memerlukan bukti kepemilikan saat pembuatan dan nol baris SUCCESS. Jika aman, aplikasi menghapus tabel staging dan mencatat cleanup serta reservasi pengganti dalam satu transaksi. Jika staging belum pernah dibuat, tidak ada tabel yang dihapus.
+
+Transfer pengganti menggunakan UUID, monitoring, dan snapshot MySQL baru. `retry_of_id` menunjuk percobaan sebelumnya. Pemeriksaan COUNT dan SUM menggunakan snapshot baru karena `--as-of-date` menentukan tanggal partisi dan query tetap membaca seluruh tabel sumber. Pemanggil yang hanya meminjamkan cursor lewat `transfer()` tidak menjalankan retry penuh.
+
+**Retry finalisasi** berlaku jika seluruh batch SUCCESS, staging dan agregat sesuai dengan monitoring, serta partisi belum terpasang. Aplikasi menjalankan kembali validasi dan publikasi atomik dengan monitoring yang sama tanpa membuka MySQL, menghapus staging, atau mengulang COPY.
+
+**Setelah restart**, jalankan kembali perintah yang sama untuk tanggal transfer tersebut. Aplikasi membaca reservasi `RETRY_WAIT` atau `FINALIZATION_WAIT` dari PostgreSQL dan memeriksa ulang lock serta data setelah jeda. Restart tidak menghapus hitungan retry. Jika batas tercapai, kepemilikan meragukan, hasil transaksi belum terkonfirmasi, atau validasi gagal, periksa riwayat sebelum mengambil tindakan. Kesalahan izin, autentikasi, sintaks, dan constraint tidak memicu retry otomatis.
+
+```sql
+SELECT id, batch_id, as_of_date, status, current_stage, retry_of_id, retry_count,
+       finalization_retry_count, retry_type, retryable, cleanup_status, cleanup_at,
+       staging_oid, error_message
+FROM etl_monitoring.monitoring
+WHERE run_type = 'TRANSFER' AND destination_table = 'bronze_promas.trans_gadai'
+ORDER BY id DESC LIMIT 20;
+```
+
+Jalankan tes berikut pada database uji dengan hak `CREATEDB`. Tes integrasi memakai tabel dan sesi PostgreSQL sementara dengan COMMIT nyata.
+
+```powershell
+python -m pytest -v tests/unit/test_retry_policy.py tests/integration/test_cleanup_retry.py
+```

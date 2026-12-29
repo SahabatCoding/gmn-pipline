@@ -90,7 +90,7 @@ def _published(db, run):
     require(actual == (count, 0), "Partisi berbeda dari transfer yang tercatat.")
 
 
-def _fail_interrupted(db, run, pending):
+def _fail_interrupted(db, run, pending, *, retryable=False):
     """Kedua UPDATE harus berhasil bersama dalam transaksi pemeriksaan."""
     if pending is not None:
         result = db.execute(
@@ -103,10 +103,10 @@ def _fail_interrupted(db, run, pending):
         require(result.rowcount == 1, "Batch berubah selama recovery.")
     result = db.execute(
         """UPDATE etl_monitoring.monitoring
-           SET status='FAILED', current_stage='STARTUP_RECOVERY', finished_at=now(), updated_at=now(),
+           SET status='FAILED', current_stage='STARTUP_RECOVERY', retryable=%s, finished_at=now(), updated_at=now(),
                error_message='Proses sebelumnya terhenti sebelum transfer selesai'
            WHERE id=%s AND batch_id=%s AND as_of_date=%s AND status='RUNNING'""",
-        (run["id"], run["batch_id"], run["as_of_date"]),
+        (retryable, run["id"], run["batch_id"], run["as_of_date"]),
     )
     require(result.rowcount == 1, "Monitoring berubah selama recovery.")
 
@@ -173,9 +173,13 @@ def _inspect(db, day):
         _published(db, published[0])
         raise AlreadyComplete(f"Partisi tanggal {day} sudah selesai dan terverifikasi.")
     if not running:
+        require(not any(r["status"] == "FAILED" and r.get("retryable") is True
+                        for r in history), "Transfer gagal masih memiliki riwayat retry.")
         return False
 
     run = running[0]
+    require(run["current_stage"] not in ("RETRY_WAIT", "FINALIZATION_WAIT"),
+            "Reservasi retry masih menunggu.")
     previous = run["as_of_date"]
     require(previous is not None, "Tanggal transfer lama hilang.")
     if previous != day:
@@ -218,3 +222,108 @@ def check_startup(db, day):
         logger.warning("Startup | %s", message)
         raise StartupBlocked(message)
     logger.info("Startup | kondisi aman, lanjut transfer")
+
+
+def retry_candidate(db, day):
+    """Pilih ujung rantai percobaan di bawah lock, termasuk kegagalan tanpa staging."""
+    require(db.execute(
+        """SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted
+           AND pid=pg_backend_pid() AND classid=0 AND objid=1001 AND objsubid=1
+           AND mode='ExclusiveLock' AND database=(SELECT oid FROM pg_database
+                                                  WHERE datname=current_database()))"""
+    ).fetchone()[0], "Sesi tidak memegang advisory lock 1001.")
+    with db.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """SELECT * FROM etl_monitoring.monitoring
+               WHERE run_type='TRANSFER' AND source_table='trans_gadai'
+                 AND destination_table='bronze_promas.trans_gadai'
+                 AND (status IN ('RUNNING','PENDING') OR as_of_date=%s
+                      OR (status='FAILED' AND retryable AND NOT EXISTS (
+                          SELECT FROM etl_monitoring.monitoring child
+                          WHERE child.retry_of_id=monitoring.id)))
+               FOR UPDATE""", (day,)
+        )
+        history = cur.fetchall()
+    for row in history:
+        require(row["as_of_date"] == day,
+                f"Transfer tanggal {row['as_of_date']} belum selesai. Periksa tanggal tersebut.")
+        require(row["status"] != "PENDING", "Monitoring masih PENDING.")
+    records = {r["id"]: r for r in history}
+    parents = set()
+    for row in history:
+        parent = row["retry_of_id"]
+        if parent is None:
+            require(row["retry_count"] == 0, "Rantai retry terputus.")
+            continue
+        old = records.get(parent)
+        require(old and old["status"] == "FAILED" and old["retryable"]
+                and row["retry_count"] == old["retry_count"] + 1
+                and (old["staging_oid"] is None or old["cleanup_status"] == "SUCCESS"),
+                "Riwayat retry tidak konsisten.")
+        parents.add(parent)
+    leaves = [r for r in history if r["id"] not in parents]
+    target = _partition(db, day)
+    oid = staging_oid(db)
+    success = [r for r in leaves if r["status"] == "SUCCESS"]
+    if target or success:
+        require(target and len(success) == 1 and oid is None
+                and not any(r["status"] == "RUNNING" for r in leaves),
+                "Partisi dan monitoring bertentangan.")
+        _published(db, success[0])
+        raise AlreadyComplete(f"Partisi tanggal {day} sudah selesai dan terverifikasi.")
+    require(len(leaves) <= 1, "Lebih dari satu rangkaian transfer untuk tanggal ini.")
+    if not leaves:
+        require(oid is None, "Staging tidak memiliki pemilik yang terverifikasi.")
+        return None
+    run = leaves[0]
+    require(run["cleanup_status"] is None and run["cleanup_at"] is None,
+            "Catatan pengganti cleanup tidak ditemukan.")
+    logger.info("Startup retry | %s | %s | tahap %s | status %s | staging ada=%s",
+                day, run["batch_id"], run["current_stage"], run["status"], oid is not None)
+    require(run["staging_oid"] == oid, "OID staging berbeda dari monitoring.")
+    if oid is not None:
+        db.execute("LOCK TABLE bronze_promas.staging_trans_gadai IN ACCESS EXCLUSIVE MODE")
+        require(staging_oid(db) == oid and db.execute(
+            """SELECT relkind='r' AND NOT relispartition AND NOT EXISTS
+                 (SELECT FROM pg_inherits WHERE inhrelid=%s OR inhparent=%s)
+               FROM pg_class WHERE oid=%s""", (oid, oid, oid)
+        ).fetchone() == (True,), "Staging bukan tabel mandiri.")
+    return run
+
+
+def retry_evidence(db, run):
+    """Kembalikan kelengkapan sumber dan ID batch aktif, tanpa menebak isi RAM."""
+    rows = _batches(db, run)
+    if run["staging_oid"] is None:
+        require(not rows and run["current_stage"] in (
+            "SOURCE_AGGREGATION", "PREPARE_STAGING", "RETRY_WAIT", "STARTUP_RECOVERY"
+        ), "Staging hilang atau tahap tidak konsisten.")
+        if run["source_count"] is None:
+            require(run["source_sum"] is None and run["total_batches"] is None,
+                    "Agregat sumber tidak lengkap.")
+        else:
+            check_batches(run, rows)
+        return False, None
+
+    require(run["current_stage"] not in ("SOURCE_AGGREGATION", "RETRY_WAIT"),
+            "Staging sudah ada sebelum transfer dimulai.")
+    require(not rows or run["current_stage"] != "PREPARE_STAGING",
+            "Batch tercatat sebelum staging siap.")
+    # FAILED hanya boleh berada di ujung dengan nol baris setelah rollback.
+    if rows and rows[-1][2] == "FAILED":
+        key, index, _, size = rows[-1]
+        require(run["status"] == "FAILED" and size == 0, "Batch gagal tidak konsisten.")
+        rows[-1] = (key, index, "RUNNING", 0)
+        loaded, _ = check_batches(run, rows)
+        pending = None
+    else:
+        loaded, pending = check_batches(run, rows)
+    require(not pending or (run["status"] == "RUNNING" and run["current_stage"] in ("EXTRACT", "LOAD")),
+            "Batch RUNNING belum terkonfirmasi.")
+    totals = validate_staging(db, run["batch_id"], run["as_of_date"])
+    require(not totals.wrong_uuid and not totals.wrong_date and totals.count == loaded,
+            "UUID, tanggal atau COUNT staging tidak cocok.")
+    complete = loaded == run["source_count"]
+    if complete:
+        require(totals.total == run["source_sum"], "SUM akhir staging berbeda dari sumber.")
+    return complete, pending

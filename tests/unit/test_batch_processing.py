@@ -68,6 +68,7 @@ def test_custom_batch_size(monkeypatch, caplog):
     metrics = []
     db = MagicMock()
     db.closed = False
+    db.execute.return_value.rowcount = 1
     pipeline.transfer(source, db, DAY, metrics.append, batch_size=3)
     assert [item.row_count for item in metrics] == [3, 3, 1]
     assert [c.args[0] for c in source.fetchmany.call_args_list] == [3, 3, 3]
