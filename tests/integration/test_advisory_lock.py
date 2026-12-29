@@ -42,6 +42,9 @@ def assert_available(other):
 
 def configure_cli(monkeypatch, db, day):
     monkeypatch.setattr(sys, "argv", ["staging.py", "--as-of-date", day.isoformat()])
+    settings = staging.load_settings()
+    settings["POSTGRES_DATABASE"] = db.info.dbname
+    monkeypatch.setattr(staging, "load_settings", lambda: settings)
     monkeypatch.setattr(staging, "connect_datamart", lambda settings: nullcontext(db))
     mysql = Mock()
     monkeypatch.setattr(staging, "connect_mysql", mysql)

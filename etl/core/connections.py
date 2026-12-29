@@ -5,7 +5,7 @@ import logging
 import mysql.connector
 import psycopg
 
-from etl.core.config import ConfigError, database_config
+from etl.core.config import ConfigError, database_config, reconnect_config
 from etl.monitoring.progress import stage
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,7 @@ def connect_mysql(options):
         return mysql.connector.connect(**options, connection_timeout=5)
 
 
-def connect_postgres(options):
+def connect_postgres(options, *, timeout=5):
     """Petakan opsi database ke parameter dbname yang digunakan psycopg."""
     with stage(logger, "Koneksi PostgreSQL"):
         return psycopg.connect(
@@ -26,7 +26,7 @@ def connect_postgres(options):
             dbname=options["database"],
             user=options["user"],
             password=options["password"],
-            connect_timeout=5,
+            connect_timeout=timeout,
         )
 
 
@@ -35,4 +35,4 @@ def connect_datamart(settings):
     options = database_config(settings, "POSTGRES")
     if options["database"] != "datamart_dev":
         raise ConfigError("POSTGRES_DATABASE harus datamart_dev")
-    return connect_postgres(options)
+    return connect_postgres(options, timeout=reconnect_config(settings).timeout)

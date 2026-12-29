@@ -2,6 +2,7 @@
 
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -45,3 +46,25 @@ def database_config(settings, prefix):
             value = int(value)
         options[field] = value
     return options
+
+
+@dataclass(frozen=True)
+class ReconnectConfig:
+    timeout: int = 5
+    attempts: int = 5
+    interval: int = 5
+
+
+def reconnect_config(settings):
+    """Batas pembukaan sesi dan percobaan pengganti per gangguan."""
+    def number(name, minimum):
+        value = settings.get(name, "5")
+        if not value or not re.fullmatch(r"[0-9]+", value) or int(value) < minimum:
+            raise ConfigError(f"{name} harus bilangan bulat minimal {minimum}")
+        return int(value)
+
+    return ReconnectConfig(
+        number("POSTGRES_CONNECT_TIMEOUT", 1),
+        number("POSTGRES_RECONNECT_MAX_ATTEMPTS", 1),
+        number("POSTGRES_RECONNECT_INTERVAL_SECONDS", 0),
+    )

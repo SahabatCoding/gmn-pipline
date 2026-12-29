@@ -139,3 +139,26 @@ Setelah seluruh batch selesai, PostgreSQL memeriksa nomor batch, status SUCCESS,
 Jalankan `python -m pytest -v tests/integration/test_atomic_finalization.py` untuk mengamati publikasi dari dua sesi PostgreSQL. Tes memakai database sementara dan memerlukan hak `CREATEDB`. Hasil tersedia di `report/*_atomic_finalization.md`.
 
 Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/integration/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
+
+### Tahap 7 - Reconnect PostgreSQL
+
+Saat menjalankan `staging.py`, Python membuka sesi PostgreSQL pengganti jika jaringan terputus atau server sementara tidak tersedia. Pengaturan berikut opsional di `.env`.
+
+| Variabel | Bawaan | Arti |
+| --- | ---: | --- |
+| POSTGRES_CONNECT_TIMEOUT | 5 | Batas waktu membuka koneksi dalam detik, bilangan bulat positif |
+| POSTGRES_RECONNECT_MAX_ATTEMPTS | 5 | Jumlah maksimum percobaan baru per gangguan, bilangan bulat positif |
+| POSTGRES_RECONNECT_INTERVAL_SECONDS | 5 | Jeda dalam detik antarpercobaan, bilangan bulat mulai dari nol |
+
+Percobaan pengganti pertama langsung berjalan. Kegagalan pemeriksaan koneksi ikut mengurangi jatah percobaan. Kesalahan autentikasi, konfigurasi, izin, dan SQL langsung menghentikan operasi yang gagal.
+
+Setiap sesi memeriksa `datamart_dev` dan mengambil advisory lock `1001` sebelum memeriksa data. Jika lock sibuk, CLI keluar dengan kode 2. Log terminal menunjukkan tahap, percobaan, dan keputusan setelah pemeriksaan.
+
+- Batch SUCCESS dengan identitas dan baris yang cocok dilanjutkan tanpa COPY kedua. Metrik tambahan dapat kosong jika koneksi putus sesudah COMMIT.
+- Batch RUNNING hanya dikirim ulang sekali jika transaksi lama sudah batal, staging konsisten, dan seluruh baris masih tersedia di RAM. Cursor MySQL tetap sama.
+- Partisi yang sudah terpasang dan terkonfirmasi SUCCESS dipertahankan. Jika finalisasi batal dan staging lengkap, validasi serta finalisasi diulang maksimal sekali.
+- Jika bukti bertentangan, snapshot MySQL hilang, atau batas percobaan tercapai, transfer berhenti. Periksa log dan monitoring sebelum mengambil tindakan. Staging tidak dihapus otomatis.
+
+Pemulihan hanya berlaku dalam proses Python yang sama. Pemanggil yang meminjamkan koneksi PostgreSQL langsung, termasuk tes dengan transaksi luar, tetap mengendalikan sesi dan rollback sendiri.
+
+Jalankan `python -m pytest -v tests/integration/test_reconnect.py` dengan akun PostgreSQL uji yang memiliki hak `CREATEDB`. Tes memakai cursor sumber simulasi dan sesi PostgreSQL nyata di database sementara. Laporan tersimpan di `report/*_reconnect.md`. Gunakan konfigurasi database uji untuk menjalankan seluruh suite dengan `python -m pytest -v`.
