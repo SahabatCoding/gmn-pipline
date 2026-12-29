@@ -340,9 +340,12 @@ def test_aggregation_failed(db):
 
 def test_staging_failure(db):
     create_staging(db, DAY)
+    before = row_counts(db)
+    source = source_cursor([])
     with pytest.raises(ValueError, match="Staging"):
-        pipeline.transfer(source_cursor([]), db, DAY)
-    assert_failed(db, "PREPARE_STAGING")
+        pipeline.transfer(source, db, DAY)
+    source.execute.assert_not_called()
+    assert row_counts(db) == before
 
 
 def test_second_extract_failure(db):
