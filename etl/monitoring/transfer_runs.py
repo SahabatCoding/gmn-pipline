@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from etl.core.reconnect import UnsafeResume, disconnected
 
+from etl.recovery.retry_policy import retryable
 from etl.validation.aggregates import StagingTotals
 
 
@@ -59,6 +60,7 @@ class Run:
     totals: StagingTotals | None = None
     started: float = field(default_factory=perf_counter)
 
+    can_retry: bool = False
     recovery_pending: bool = False
     staging_oid: int | None = None
     source: tuple | None = None
@@ -98,12 +100,12 @@ class Run:
             """UPDATE etl_monitoring.monitoring
                SET destination_count = %s, destination_sum = %s,
                    count_difference = source_count - %s, sum_difference = source_sum - %s,
-                   status = %s, current_stage = %s, validation_status = %s,
+                   retryable = %s, status = %s, current_stage = %s, validation_status = %s,
                    partition_status = %s, error_message = %s, duration_seconds = %s,
                    finished_at = clock_timestamp(), updated_at = clock_timestamp()
                WHERE id = %s AND batch_id = %s AND status = 'RUNNING'""",
             (count, total, count, total,
-             "FAILED" if self.error else "SUCCESS", self.stage if self.error else "COMPLETED",
+             self.can_retry, "FAILED" if self.error else "SUCCESS", self.stage if self.error else "COMPLETED",
              self.validation, self.partition, self.error, perf_counter() - self.started,
              self.id, self.batch_id),
         )
@@ -160,18 +162,27 @@ def monitor_run(db, *, day=None, batch_size=None, batch_id=None):
 
         run = db.recover("INSERT monitoring", identify)
         db.require_snapshot()
+    with track_run(db, run):
+        yield run
+
+
+@contextmanager
+def track_run(db, run):
+    """Catat kegagalan juga untuk reservasi yang sudah memiliki monitoring."""
     try:
         yield run
     except BaseException as error:
         if run.recovery_pending or run.finalized or run.final_outcome_unknown or run.batch_outcome_unknown or db.closed:
             raise
         run.error = safe_error(error)
+        run.can_retry = retryable(error, run.stage)
         if run.validation == "SUCCESS":
             run.partition = "FAILED"
         try:
             with db.transaction():
                 run.finish(db)
         except Exception as recording_error:
+            run.can_retry = False
             error.add_note(f"Gagal memperbarui monitoring ({safe_error(recording_error)})")
         raise
     else:

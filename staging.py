@@ -1,18 +1,19 @@
 """Jalankan transfer satu snapshot trans_gadai dari MySQL ke PostgreSQL."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import date
 
 import mysql.connector
 import psycopg
 
 from etl.core.advisory_lock import TransferBusy
-from etl.core.config import database_config, get_batch_size, load_settings
+from etl.core.config import database_config, get_batch_size, load_settings, retry_config
 from etl.core.connections import connect_datamart, connect_mysql
 from etl.core.logger import configure_logging
 from etl.core.reconnect import managed_session
 from etl.extract.snapshot import open_snapshot
-from etl.pipelines.transfer import transfer_session
+from etl.recovery.retry import execute
 from etl.recovery.startup import AlreadyComplete
 
 
@@ -29,7 +30,10 @@ def main():
     settings = load_settings()
     try:
         batch_size = get_batch_size(settings)
-        with managed_session(settings, connect_datamart) as db, transfer_session(db, day) as run:
+        config = retry_config(settings)
+
+        @contextmanager
+        def snapshot():
             with connect_mysql(database_config(settings, "MYSQL")) as mysql_db:
                 source = open_snapshot(mysql_db)
                 # Ping saat hasil SELECT masih dibaca dapat mengganggu cursor tanpa buffer.
@@ -38,7 +42,10 @@ def main():
                     source_id is not None and mysql_db.connection_id == source_id
                     and mysql_db.in_transaction
                 )
-                batch_id, matches = run(source, day, batch_size=batch_size)
+                yield source
+
+        with managed_session(settings, connect_datamart) as db:
+            batch_id, matches = execute(db, day, batch_size, config, snapshot)
     except AlreadyComplete as result:
         print(result)
         return 0

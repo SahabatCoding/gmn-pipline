@@ -43,6 +43,21 @@ ALTER TABLE etl_monitoring.monitoring
 CREATE UNIQUE INDEX IF NOT EXISTS monitoring_batch_id_uidx
     ON etl_monitoring.monitoring (batch_id);
 
+-- Simpan hubungan antarpercobaan dan identitas staging sejak CREATE TABLE.
+ALTER TABLE etl_monitoring.monitoring
+    ADD COLUMN IF NOT EXISTS retry_of_id BIGINT REFERENCES etl_monitoring.monitoring(id),
+    ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    ADD COLUMN IF NOT EXISTS finalization_retry_count INTEGER NOT NULL DEFAULT 0
+        CHECK (finalization_retry_count >= 0),
+    ADD COLUMN IF NOT EXISTS retry_type VARCHAR(30) CHECK (retry_type IN ('FULL_TRANSFER','FINALIZATION')),
+    ADD COLUMN IF NOT EXISTS retryable BOOLEAN,
+    ADD COLUMN IF NOT EXISTS cleanup_status VARCHAR(20) CHECK (cleanup_status = 'SUCCESS'),
+    ADD COLUMN IF NOT EXISTS cleanup_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS staging_oid OID;
+
+CREATE UNIQUE INDEX IF NOT EXISTS monitoring_retry_parent_uidx
+    ON etl_monitoring.monitoring (retry_of_id) WHERE retry_of_id IS NOT NULL;
+
 -- Kolom tambahan dibiarkan NULL untuk riwayat yang belum diukur.
 ALTER TABLE etl_monitoring.monitoring
     ALTER COLUMN created_at SET DEFAULT clock_timestamp(),
