@@ -49,7 +49,7 @@ def advisory_lock(db):
         failure = error
         raise
     finally:
-        if acquired:
+        if acquired and not db.closed:
             try:
                 _release(db)
             except Exception as error:

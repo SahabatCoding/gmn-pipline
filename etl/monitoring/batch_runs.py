@@ -1,6 +1,9 @@
 """Simpan SUCCESS bersama COPY dan lengkapi metrik setelah transaksi selesai."""
 
 
+from etl.core.reconnect import UnsafeResume
+
+
 def batch_stage(db, run, run_id, stage):
     """Perbarui kedua tabel dalam lingkup transaksi pemanggil."""
     with db.transaction():
@@ -76,3 +79,24 @@ def mark_failed(db, run_id, metrics, error, stage):
         )
         if result.rowcount != 1:
             raise RuntimeError(f"Batch {run_id} tidak berstatus RUNNING.")
+
+
+def batch_history(db, run, number=None, run_id=None):
+    """Pastikan urutan, ukuran dan identitas setiap batch hingga posisi cursor."""
+    count, _, size, batches = run.source
+    history = db.execute(
+        """SELECT id, batch_number, status, row_count FROM etl_monitoring.batch_runs
+           WHERE monitoring_id = %s ORDER BY batch_number""", (run.id,),
+    ).fetchall()
+    if len(history) != (number or batches):
+        raise UnsafeResume("Jumlah batch tidak sesuai.")
+    loaded = 0
+    for i, (key, index, status, rows) in enumerate(history, 1):
+        if index != i or (i == number and run_id is not None and key != run_id):
+            raise UnsafeResume("Identitas batch berbeda.")
+        if i == number and status == "RUNNING" and rows == 0:
+            return key, status, loaded
+        if status != "SUCCESS" or rows != min(size, count - loaded):
+            raise UnsafeResume("Status atau jumlah baris batch tidak sesuai.")
+        loaded += rows
+    return run_id, "SUCCESS", loaded

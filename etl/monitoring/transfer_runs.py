@@ -3,7 +3,9 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from time import perf_counter
-from uuid import UUID
+from uuid import UUID, uuid4
+
+from etl.core.reconnect import UnsafeResume, disconnected
 
 from etl.validation.aggregates import StagingTotals
 
@@ -56,6 +58,18 @@ class Run:
     finalized: bool = False
     totals: StagingTotals | None = None
     started: float = field(default_factory=perf_counter)
+
+    recovery_pending: bool = False
+    staging_oid: int | None = None
+    source: tuple | None = None
+
+    def recover(self, db, step, verify):
+        # Jangan menulis FAILED bila lock atau bukti transaksi belum diperoleh.
+        self.recovery_pending = True
+        result = db.recover(step, verify)
+        db.require_snapshot()
+        self.recovery_pending = False
+        return result
 
     def set_stage(self, db, stage):
         self.stage = stage
@@ -112,21 +126,44 @@ class Run:
 def monitor_run(db, *, day=None, batch_size=None, batch_id=None):
     """Commit awal hanya pada eksekusi normal. Transaksi luar tes tetap memakai savepoint."""
     start = perf_counter()
-    with db.transaction():
-        run = Run(*db.execute(
-            """INSERT INTO etl_monitoring.monitoring
-               (batch_id, run_type, as_of_date, source_table, destination_table, batch_size,
-                status, current_stage, started_at, updated_at)
-               VALUES (COALESCE(%s, gen_random_uuid()), %s, %s, 'trans_gadai', %s, %s,
-                       'RUNNING', 'SOURCE_AGGREGATION', clock_timestamp(), clock_timestamp())
-               RETURNING id, batch_id""",
-            (batch_id, "TRANSFER" if day else "SOURCE_ONLY", day,
-             "bronze_promas.trans_gadai" if day else None, batch_size),
-        ).fetchone(), started=start)
+    if day and batch_id is None:
+        batch_id = uuid4()
+    try:
+        with db.transaction():
+            run = Run(*db.execute(
+                """INSERT INTO etl_monitoring.monitoring
+                   (batch_id, run_type, as_of_date, source_table, destination_table, batch_size,
+                    status, current_stage, started_at, updated_at)
+                   VALUES (COALESCE(%s, gen_random_uuid()), %s, %s, 'trans_gadai', %s, %s,
+                           'RUNNING', 'SOURCE_AGGREGATION', clock_timestamp(), clock_timestamp())
+                   RETURNING id, batch_id""",
+                (batch_id, "TRANSFER" if day else "SOURCE_ONLY", day,
+                 "bronze_promas.trans_gadai" if day else None, batch_size),
+            ).fetchone(), started=start)
+    except Exception as error:
+        if not day or not disconnected(db, error):
+            raise
+
+        def identify(conn):
+            row = conn.execute(
+                """SELECT id, batch_id FROM etl_monitoring.monitoring
+                   WHERE batch_id = %s AND run_type = 'TRANSFER' AND as_of_date = %s
+                     AND batch_size = %s AND status = 'RUNNING' AND source_count IS NULL
+                     AND current_stage = 'SOURCE_AGGREGATION'
+                     AND source_table = 'trans_gadai' AND destination_table = 'bronze_promas.trans_gadai'
+                     AND NOT EXISTS (SELECT FROM etl_monitoring.batch_runs WHERE monitoring_id = monitoring.id)""",
+                (batch_id, day, batch_size),
+            ).fetchone()
+            if not row:
+                raise UnsafeResume("Pembuatan monitoring belum terkonfirmasi.")
+            return Run(*row, started=start)
+
+        run = db.recover("INSERT monitoring", identify)
+        db.require_snapshot()
     try:
         yield run
     except BaseException as error:
-        if run.finalized or run.final_outcome_unknown or run.batch_outcome_unknown or db.closed:
+        if run.recovery_pending or run.finalized or run.final_outcome_unknown or run.batch_outcome_unknown or db.closed:
             raise
         run.error = safe_error(error)
         if run.validation == "SUCCESS":

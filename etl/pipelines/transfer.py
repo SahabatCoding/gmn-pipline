@@ -1,7 +1,7 @@
 """Koordinasikan pembacaan snapshot, pemuatan per batch, validasi, dan pemasangan partisi."""
 
 import logging
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from time import perf_counter
 
@@ -12,6 +12,7 @@ from psycopg.pq import TransactionStatus
 
 from etl.core.advisory_lock import advisory_lock
 from etl.core.config import DEFAULT_BATCH_SIZE
+from etl.core.reconnect import TransferSession, UnsafeResume, disconnected
 from etl.extract.aggregates import read_aggregates
 from etl.extract.reader import read_batch, select_details
 from etl.load.copy import insert_details
@@ -22,6 +23,7 @@ from etl.monitoring.batch_runs import (
 )
 from etl.monitoring.metrics import batch_metrics, complete_metrics, rss
 from etl.monitoring.progress import number, seconds, stage, summarize
+from etl.monitoring.resume import inspect_run, staging_oid, verify_batch, verify_final
 from etl.monitoring.transfer_runs import monitor_run, safe_error
 from etl.validation.aggregates import validate_staging
 from etl.validation.batches import validate_batches
@@ -50,8 +52,15 @@ def load_batches(source, db, run, day, row_count,
         extract_memory = load_memory = None
         timed = partial(stage, logger, batch=batch, totals=totals, timings=timings)
         with timed("batch_runs RUNNING"):
-            run.set_stage(db, "EXTRACT")
-            run_id = start_batch(db, run.id, index)
+            try:
+                run.set_stage(db, "EXTRACT")
+                run_id = start_batch(db, run.id, index)
+            except Exception as error:
+                if not disconnected(db, error):
+                    raise
+                run_id, _ = run.recover(db, batch + " INSERT", lambda conn:
+                                        verify_batch(conn, run, day, index))
+                logger.info("%s | Catatan RUNNING ditemukan, lanjut extract", batch)
         initial_state = db.info.transaction_status
         closing = False
         start = perf_counter()
@@ -63,24 +72,48 @@ def load_batches(source, db, run, day, row_count,
             with timed("Extract MySQL"):
                 rows = read_batch(source, batch_size, row_count - offset)
             extract_memory = rss(process)
-            batch_stage(db, run, run_id, "LOAD")
-            nested = initial_state == TransactionStatus.INTRANS
-            # Ukur waktu COPY terpisah dari COMMIT atau pelepasan savepoint saat pengujian.
-            with ExitStack() as stack:
-                with timed("COPY PostgreSQL"):
-                    stack.enter_context(db.transaction())
-                    with db.cursor() as destination:
-                        insert_details(destination, run.batch_id, day, rows)
-                load_memory = rss(process)
-                batch_stage(db, run, run_id, "TRANSACTION")
-                metrics = batch_metrics(len(rows), timings, extract_memory, load_memory)
-                with timed("UPDATE batch_runs SUCCESS"):
-                    mark_success(db, run_id, metrics)
-                with timed("SAVEPOINT" if nested else "COMMIT",
-                           result="selesai" if nested else "berhasil"):
-                    closing = True
-                    stack.close()
+
+            def check(conn, *, committed=False):
+                return verify_batch(conn, run, day, index, run_id, rows, committed=committed)
+
+            for attempt in range(2):
+                closing = False
+                metrics = None
+                try:
+                    batch_stage(db, run, run_id, "LOAD")
+                    nested = initial_state == TransactionStatus.INTRANS
+                    # Ukur waktu COPY terpisah dari COMMIT atau pelepasan savepoint saat pengujian.
+                    with ExitStack() as stack:
+                        with timed("COPY PostgreSQL"):
+                            stack.enter_context(db.transaction())
+                            with db.cursor() as destination:
+                                insert_details(destination, run.batch_id, day, rows)
+                        load_memory = rss(process)
+                        batch_stage(db, run, run_id, "TRANSACTION")
+                        metrics = batch_metrics(len(rows), timings, extract_memory, load_memory)
+                        with timed("UPDATE batch_runs SUCCESS"):
+                            mark_success(db, run_id, metrics)
+                        with timed("SAVEPOINT" if nested else "COMMIT",
+                                   result="selesai" if nested else "berhasil"):
+                            closing = True
+                            stack.close()
+                    break
+                except Exception as error:
+                    if not disconnected(db, error):
+                        raise
+                    run.batch_outcome_unknown = True
+                    _, status = run.recover(db, batch + " " + run.stage, check)
+                    if status == "SUCCESS" and closing and metrics is not None:
+                        run.batch_outcome_unknown = False
+                        logger.info("%s | SUCCESS terkonfirmasi, lewati COPY", batch)
+                        break
+                    if status != "RUNNING" or attempt:
+                        raise UnsafeResume("Pengiriman ulang batch dihentikan.") from None
+                    run.batch_outcome_unknown = False
+                    logger.info("%s | RUNNING tanpa baris aktif, kirim ulang dari RAM", batch)
         except BaseException as error:
+            if run.batch_outcome_unknown is True or run.recovery_pending is True:
+                raise
             # Koneksi putus saat COMMIT tidak membuktikan bahwa PostgreSQL membatalkan batch.
             rejected = isinstance(error, (IntegrityError, SerializationFailure, DeadlockDetected))
             if (db.closed or db.info.transaction_status != initial_state
@@ -104,7 +137,10 @@ def load_batches(source, db, run, day, row_count,
         except Exception as error:
             logger.warning("%s | Metrik akhir tidak lengkap (%s), status tetap SUCCESS",
                            batch, safe_error(error))
-            if db.closed or db.info.transaction_status != initial_state:
+            if disconnected(db, error):
+                run.recover(db, batch + " metrik", partial(check, committed=True))
+                logger.info("%s | SUCCESS terkonfirmasi, lanjut tanpa mengulang COPY", batch)
+            elif db.closed or db.info.transaction_status != initial_state:
                 raise
 
         loaded = offset + metrics.row_count
@@ -120,7 +156,7 @@ def load_batches(source, db, run, day, row_count,
 @contextmanager
 def transfer_session(db):
     """Ambil lock sebelum membuka MySQL. Pemanggil menentukan kapan pemeriksaan uji selesai."""
-    with advisory_lock(db):
+    with nullcontext() if isinstance(db, TransferSession) else advisory_lock(db):
         yield partial(_transfer, db)
 
 
@@ -147,10 +183,8 @@ def _transfer(db, source, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, 
         with monitor_run(db, day=day, batch_size=batch_size, batch_id=batch_id) as run:
             with timed("MySQL | COUNT dan SUM"):
                 row_count, total = read_aggregates(source)
-            run.save_source(db, row_count, total, batch_size)
-            run.set_stage(db, "PREPARE_STAGING")
-            with timed("Penyiapan staging"), db.transaction():
-                create_staging(db, day)
+            run.source = (row_count, total, batch_size, (row_count + batch_size - 1) // batch_size)
+            _prepare(db, run, day, timed)
             for metrics in load_batches(source, db, run, day, row_count, batch_size, totals=totals):
                 if on_batch is not None:
                     on_batch(metrics)
@@ -159,6 +193,30 @@ def _transfer(db, source, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, 
     finally:
         logger.info("Durasi total transfer | %s", seconds(perf_counter() - start))
         summarize(logger, totals)
+
+
+def _prepare(db, run, day, timed):
+    action = "SOURCE"
+    for attempt in range(2):
+        try:
+            if action == "SOURCE":
+                run.save_source(db, *run.source[:3])
+            run.set_stage(db, "PREPARE_STAGING")
+            with timed("Penyiapan staging"), db.transaction():
+                create_staging(db, day)
+                if isinstance(db, TransferSession):
+                    run.staging_oid = staging_oid(db)
+            return
+        except Exception as error:
+            if not disconnected(db, error):
+                raise
+            action = run.recover(db, run.stage, lambda conn: inspect_run(conn, run, day, preparing=True))
+            if action == "RUNNING":
+                logger.info("Staging transfer terkonfirmasi, lanjut ke batch")
+                return
+            if attempt:
+                run.recovery_pending = True
+                raise UnsafeResume("Penyiapan staging tidak selesai.") from None
 
 
 def _publish(db, run, day, timed):
@@ -190,6 +248,28 @@ def _publish(db, run, day, timed):
 
 
 def finalize(db, run, day, timed):
+    for attempt in range(2):
+        try:
+            return _finalize_once(db, run, day, timed)
+        except Exception as error:
+            if not disconnected(db, error):
+                raise
+            run.final_outcome_unknown = True
+            status = run.recover(db, "finalisasi " + run.stage,
+                                 lambda conn: verify_final(conn, run, day))
+            if status == "SUCCESS":
+                run.finalized = True
+                run.final_outcome_unknown = False
+                logger.info("Partisi dan monitoring SUCCESS terkonfirmasi, lewati publikasi")
+                return True
+            if attempt:
+                raise UnsafeResume("Batas pengulangan finalisasi tercapai.") from None
+            run.final_outcome_unknown = False
+            run.error = run.totals = run.validation = run.partition = None
+            logger.info("Finalisasi dibatalkan, ulangi validasi lengkap")
+
+
+def _finalize_once(db, run, day, timed):
     """Publikasikan partisi dan status akhir bersama dalam satu COMMIT atau SAVEPOINT."""
     initial = db.info.transaction_status
     nested = initial == TransactionStatus.INTRANS
@@ -212,5 +292,7 @@ def finalize(db, run, day, timed):
     try:
         run.update_duration(db)
     except Exception as error:
+        if disconnected(db, error):
+            raise
         logger.warning("Durasi finalisasi tidak diperbarui (%s), status tetap tersimpan", safe_error(error))
     return run.validation == "SUCCESS"
