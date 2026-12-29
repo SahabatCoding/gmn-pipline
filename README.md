@@ -31,7 +31,9 @@ Variabel lingkungan sistem mengungguli nilai di `.env`, termasuk jika nilainya k
 
 ## Pengujian
 
-Jalankan `python -m pytest -q tests/unit/` untuk menguji konfigurasi, koneksi, dan pemrosesan batch tanpa server database.
+Lihat [indeks skenario per komponen](docs/testing/TEST_SCENARIOS.md) untuk memilih ID, marker, dan database uji. Perintah tanpa filter menjalankan integrasi juga. Gunakan server uji terpisah.
+
+Jalankan `python -m pytest -q -m unit` untuk menguji konfigurasi, koneksi, dan pemrosesan batch tanpa server database.
 
 Jalankan `python check_connections.py` untuk memeriksa kedua server dengan batas waktu koneksi lima detik per server. Kode keluar 0 berarti keduanya berhasil.
 
@@ -82,7 +84,7 @@ Setiap transfer `trans_gadai` mencoba mengambil advisory lock PostgreSQL tingkat
 
 Lock tetap dipegang selama transaksi batch dan dilepaskan pada sesi yang sama setelah status akhir dicatat. Saat tes transfer langsung, lock juga melindungi rollback dan pemeriksaan sisa data. Laporan mencatat hasil pelepasannya.
 
-Jalankan `python -m pytest -v tests/integration/test_advisory_lock.py` untuk menguji dua sesi pada database sementara. Tes ini memerlukan hak `CREATEDB` dan akan dilewati jika hak tersebut tidak tersedia.
+Jalankan `python -m pytest -v tests/core/test_advisory_lock.py` untuk menguji dua sesi pada database sementara. Tes ini memerlukan hak `CREATEDB` dan akan dilewati jika hak tersebut tidak tersedia.
 
 ## Transfer harian ke partisi PostgreSQL
 
@@ -104,7 +106,7 @@ Jika transaksi dibatalkan, data batch dan pembaruan SUCCESS ikut dibatalkan. Set
 
 Durasi transaksi, durasi keseluruhan batch, RSS akhir dan waktu selesai diisi setelah COMMIT. Kegagalan pembaruan ini menghasilkan peringatan. Kolom yang belum terisi dapat bernilai NULL meskipun batch sudah SUCCESS.
 
-Jalankan `python -m pytest -v tests/integration/test_atomic_batch.py` untuk menguji visibilitas COMMIT dari dua sesi PostgreSQL pada database sementara (memerlukan hak `CREATEDB`). Laporan `report/*_atomic_batch.md` membandingkan jumlah baris staging untuk UUID transfer dengan total baris batch SUCCESS untuk monitoring yang sama. Tes transfer langsung menyertakan perbandingan tersebut sebelum pemasangan partisi.
+Jalankan `python -m pytest -v tests/load/test_atomic_batch.py` untuk menguji visibilitas COMMIT dari dua sesi PostgreSQL pada database sementara (memerlukan hak `CREATEDB`). Laporan `report/*_atomic_batch.md` membandingkan jumlah baris staging untuk UUID transfer dengan total baris batch SUCCESS untuk monitoring yang sama. Tes transfer langsung menyertakan perbandingan tersebut sebelum pemasangan partisi.
 
 ### Membaca hasil transfer
 
@@ -136,9 +138,9 @@ Setelah seluruh batch selesai, PostgreSQL memeriksa nomor batch, status SUCCESS,
 - Jika pemasangan atau pembaruan akhir gagal, rollback membatalkan perubahan partisi. Batch yang telah berhasil tetap ada di staging. Aplikasi mencatat kegagalan setelah rollback terkonfirmasi.
 - Jika hasil transaksi belum diketahui, aplikasi berhenti tanpa menulis ulang status akhir. Kegagalan memperbarui durasi sesudah COMMIT hanya menghasilkan peringatan.
 
-Jalankan `python -m pytest -v tests/integration/test_atomic_finalization.py` untuk mengamati publikasi dari dua sesi PostgreSQL. Tes memakai database sementara dan memerlukan hak `CREATEDB`. Hasil tersedia di `report/*_atomic_finalization.md`.
+Jalankan `python -m pytest -v tests/pipelines/test_atomic_finalization.py` untuk mengamati publikasi dari dua sesi PostgreSQL. Tes memakai database sementara dan memerlukan hak `CREATEDB`. Hasil tersedia di `report/*_atomic_finalization.md`.
 
-Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/integration/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
+Untuk menjalankan tes integrasi, pastikan staging tersedia untuk dibuat dan tanggal hari ini serta 30–31 Desember 2099 belum digunakan. Jalankan `python -m pytest -v`. Tes menggunakan savepoint dan rollback untuk membersihkan data dan partisi uji. Perintah `python -m pytest -v tests/e2e/test_transfer_database.py` menghasilkan laporan satu transfer langsung di `report/`, termasuk baris aktual `batch_runs` sebelum rollback dan hasil pemeriksaan setelahnya.
 
 ### Tahap 7 - Reconnect PostgreSQL
 
@@ -161,7 +163,7 @@ Setiap sesi memeriksa `datamart_dev` dan mengambil advisory lock `1001` sebelum 
 
 Pemulihan hanya berlaku dalam proses Python yang sama. Pemanggil yang meminjamkan koneksi PostgreSQL langsung, termasuk tes dengan transaksi luar, tetap mengendalikan sesi dan rollback sendiri.
 
-Jalankan `python -m pytest -v tests/integration/test_reconnect.py` dengan akun PostgreSQL uji yang memiliki hak `CREATEDB`. Tes memakai cursor sumber simulasi dan sesi PostgreSQL nyata di database sementara. Laporan tersimpan di `report/*_reconnect.md`. Gunakan konfigurasi database uji untuk menjalankan seluruh suite dengan `python -m pytest -v`.
+Jalankan `python -m pytest -v tests/core/test_reconnect.py` dengan akun PostgreSQL uji yang memiliki hak `CREATEDB`. Tes memakai cursor sumber simulasi dan sesi PostgreSQL nyata di database sementara. Laporan tersimpan di `report/*_reconnect.md`. Gunakan konfigurasi database uji untuk menjalankan seluruh suite dengan `python -m pytest -v`.
 
 ### Tahap 8 - Startup Recovery
 
@@ -177,7 +179,7 @@ Setiap kali `staging.py` dijalankan, Python memeriksa PostgreSQL setelah mempero
 
 Recovery mempertahankan batch SUCCESS dan tidak menjalankan ulang COPY atau memasang partisi. Jika koneksi putus saat COMMIT recovery, proses berhenti. Startup berikutnya memeriksa ulang data PostgreSQL.
 
-Untuk menguji restart, gunakan PostgreSQL uji dengan hak `CREATEDB` dan jalankan `python -m pytest -v tests/unit/test_startup_recovery.py tests/integration/test_startup_recovery_database.py`. Tes menutup sesi sumber gangguan di database sementara dan memeriksa hasilnya dari sesi lain.
+Untuk menguji restart, gunakan PostgreSQL uji dengan hak `CREATEDB` dan jalankan `python -m pytest -v tests/recovery/test_startup_policy.py tests/recovery/test_startup.py`. Tes menutup sesi sumber gangguan di database sementara dan memeriksa hasilnya dari sesi lain.
 
 ### Tahap 9 - Cleanup dan Retry
 
@@ -211,7 +213,7 @@ ORDER BY id DESC LIMIT 20;
 Jalankan tes berikut pada database uji dengan hak `CREATEDB`. Tes integrasi memakai tabel dan sesi PostgreSQL sementara dengan COMMIT nyata.
 
 ```powershell
-python -m pytest -v tests/unit/test_retry_policy.py tests/integration/test_cleanup_retry.py
+python -m pytest -v tests/recovery/test_retry_policy.py tests/recovery/test_cleanup_retry.py
 ```
 
 ### Tahap 10 - Logging permanen dan alarm PIC
@@ -267,10 +269,12 @@ ORDER BY created_at DESC LIMIT 20;
 
 #### Pengujian
 
+Lihat [indeks skenario per komponen](docs/testing/TEST_SCENARIOS.md) untuk memilih ID, marker, dan database uji. Perintah tanpa filter menjalankan integrasi juga. Gunakan server uji terpisah.
+
 Gunakan database uji dengan hak `CREATEDB`. Tes mengisolasi direktori log dan antrean, serta menggunakan simulasi Telegram dan SMTP.
 
 ```powershell
-python -m pytest -v tests/unit/test_logging.py tests/unit/test_notification.py
-python -m pytest -v tests/integration/test_notification_database.py
+python -m pytest -v tests/core/test_logger.py tests/notifications/test_notification.py
+python -m pytest -v tests/notifications/test_dispatcher.py
 python -m pytest -v
 ```

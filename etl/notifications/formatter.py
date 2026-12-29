@@ -33,3 +33,56 @@ def format_message(state, event, reason):
         parts.append(reason)
     parts.append(ACTIONS[event])
     return clean(" | ".join(parts), state)
+
+
+TITLES = {
+    "SUCCESS": "✅ Transfer berhasil",
+    "RECOVERED": "✅ Transfer pulih",
+    "VALIDATION_FAILED": "🔴 Validasi gagal",
+    "RETRY_EXHAUSTED": "🔴 Transfer gagal",
+    "FINALIZATION_EXHAUSTED": "🔴 Finalisasi gagal",
+    "DATABASE_UNAVAILABLE": "🔴 Database tidak tersedia",
+    "AUTH_FAILED": "🔴 Akses database ditolak",
+    "STARTUP_BLOCKED": "🟠 Transfer diblokir",
+    "CLEANUP_FAILED": "🔴 Pembersihan staging gagal",
+    "OUTCOME_UNKNOWN": "🟠 Transaksi belum terkonfirmasi",
+    "TRANSFER_FAILED": "🔴 Transfer gagal",
+}
+
+
+def telegram_time(stamp):
+    zone = {"+0700": "WIB", "+0800": "WITA", "+0900": "WIT"}.get(
+        stamp.strftime("%z"), stamp.strftime("UTC%z"))
+    months = "Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des".split()
+    return f"{stamp.day} {months[stamp.month - 1]} {stamp.year} · {stamp:%H.%M} {zone}"
+
+
+def telegram_message(state, event, reason="", *, test=False):
+    """Simpan teks biasa agar antrean dan riwayat tetap mudah dibaca."""
+    stamp = now()
+    title = TITLES[event]
+    lines = [f"[TES] {title}" if test else title, f"trans_gadai · {state.env}", ""]
+    if reason and event not in ("SUCCESS", "RECOVERED"):
+        lines.extend([reason, ""])
+    if state.day != stamp.date():
+        lines.append(f"Tanggal data  {state.day}")
+    if event not in ("SUCCESS", "RECOVERED"):
+        lines.append(f"Tahap  {state.stage}")
+    if state.batch != "-":
+        lines.append(f"Batch  {state.batch.replace('/', ' dari ')}")
+    if state.count is not None:
+        loaded = f"{state.loaded:,}".replace(",", ".")
+        total = f"{state.count:,}".replace(",", ".")
+        percent = f"{state.loaded / state.count:.1%}".replace(".", ",") if state.count else ""
+        lines.append(f"{loaded} dari {total} baris" + (f" · {percent}" if percent else ""))
+    if state.retry:
+        lines.append(f"Percobaan ulang  {state.retry} kali")
+    if event == "VALIDATION_FAILED" and state.difference is not None:
+        lines.append(f"Selisih jumlah baris  {state.difference}")
+    lines.extend(["", "Ini simulasi. Tidak perlu tindakan." if test else ACTIONS[event],
+                  "", telegram_time(stamp)])
+    if not test:
+        if state.monitoring:
+            lines.append(f"Monitoring #{state.monitoring}")
+        lines.append(f"ID eksekusi  {state.uid}")
+    return "\n".join(clean(line, state) for line in lines)
