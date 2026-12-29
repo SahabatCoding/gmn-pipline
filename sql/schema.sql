@@ -113,4 +113,21 @@ CREATE TABLE IF NOT EXISTS bronze_promas.trans_gadai (
         REFERENCES etl_monitoring.monitoring (batch_id)
 ) PARTITION BY LIST (as_of_date);
 
+CREATE TABLE IF NOT EXISTS etl_monitoring.notification_logs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    delivery_id UUID NOT NULL UNIQUE,
+    monitoring_id BIGINT REFERENCES etl_monitoring.monitoring(id),
+    execution_id UUID NOT NULL,
+    incident_key VARCHAR(255) NOT NULL,
+    channel VARCHAR(30) NOT NULL CHECK (channel IN ('EMAIL','TELEGRAM')),
+    severity VARCHAR(20) NOT NULL,
+    event_type VARCHAR(50) NOT NULL,
+    message TEXT NOT NULL,
+    status VARCHAR(20) NOT NULL CHECK (status IN ('PENDING','SENT','FAILED')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    error_message TEXT,
+    sent_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 COMMIT;

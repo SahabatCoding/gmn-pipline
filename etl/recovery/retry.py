@@ -6,6 +6,7 @@ from functools import partial
 from time import sleep
 from uuid import UUID
 
+from etl.core.logger import update
 from etl.core.reconnect import disconnected
 from etl.monitoring.progress import stage
 from etl.monitoring.resume import staging_oid
@@ -57,6 +58,8 @@ def _reserve(db, day, config):
         allowed = FINAL_STAGES if failed else {"TRANSACTION", "PREPARE_STAGING", "RETRY_FINALIZATION"}
         require(current in allowed, "Tahap terakhir tidak cocok dengan staging lengkap.")
         number = row["finalization_retry_count"] + 1
+        if number > config.attempts:
+            update(event="FINALIZATION_EXHAUSTED")
         require(number <= config.attempts, "Batas retry finalisasi tercapai.")
         result = db.execute(
             """UPDATE etl_monitoring.monitoring SET status='RUNNING',
@@ -79,7 +82,11 @@ def _reserve(db, day, config):
         row.update(status="FAILED", retryable=True)
     if row["retry_count"] >= config.attempts:
         return False  # Simpan hasil recovery, tanpa DROP.
-    return Reservation(reserve_transfer(db, row), False, row["retry_count"] + 1)
+    try:
+        return Reservation(reserve_transfer(db, row), False, row["retry_count"] + 1)
+    except Exception:
+        update(event="CLEANUP_FAILED")
+        raise
 
 
 def _confirmed(db, reservation, day):
@@ -112,6 +119,7 @@ def _plan(db, day, config):
         reservation = db.recover("COMMIT reservasi retry",
                                  lambda conn: _confirmed(conn, reservation, day))
     if reservation is False:
+        update(event="RETRY_EXHAUSTED")
         raise StartupBlocked("Batas retry transfer tercapai. Staging dipertahankan.")
     return reservation
 
@@ -157,6 +165,7 @@ def execute(db, day, batch_size, config, snapshot):
             check_startup(db, day)
             reservation = None
         if reservation:
+            update(retry=reservation.number, recovered=True, stage="RETRY_WAIT")
             logger.info("Retry %s %s/%s | %s | jeda %s detik",
                         "finalisasi" if reservation.final else "transfer", reservation.number,
                         config.attempts, reservation.uid, config.interval)
@@ -175,6 +184,8 @@ def execute(db, day, batch_size, config, snapshot):
         run = None
         try:
             with context as run:
+                if not reservation:
+                    update(root=run.batch_id)
                 if reservation and reservation.final:
                     return run.batch_id, transfer.finalize(db, run, day, partial(stage, logger))
                 with snapshot() as source:

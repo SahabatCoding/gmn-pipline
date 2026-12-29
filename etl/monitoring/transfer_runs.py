@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from time import perf_counter
 from uuid import UUID, uuid4
 
+from etl.core.logger import update
 from etl.core.reconnect import UnsafeResume, disconnected
 
 from etl.recovery.retry_policy import retryable
@@ -75,6 +76,7 @@ class Run:
 
     def set_stage(self, db, stage):
         self.stage = stage
+        update(stage=stage)
         with db.transaction():
             db.execute(
                 """UPDATE etl_monitoring.monitoring
@@ -169,9 +171,13 @@ def monitor_run(db, *, day=None, batch_size=None, batch_id=None):
 @contextmanager
 def track_run(db, run):
     """Catat kegagalan juga untuk reservasi yang sudah memiliki monitoring."""
+    update(monitoring=run.id, batch_id=run.batch_id, stage=run.stage, batch="-", difference=None,
+           count=run.source[0] if run.source else None, loaded=run.source[0] if run.source else 0)
     try:
         yield run
     except BaseException as error:
+        if run.batch_outcome_unknown or run.final_outcome_unknown:
+            update(event="OUTCOME_UNKNOWN")
         if run.recovery_pending or run.finalized or run.final_outcome_unknown or run.batch_outcome_unknown or db.closed:
             raise
         run.error = safe_error(error)

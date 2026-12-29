@@ -11,6 +11,7 @@ from psycopg.errors import DeadlockDetected, SerializationFailure
 from psycopg.pq import TransactionStatus
 
 from etl.core.advisory_lock import advisory_lock
+from etl.core.logger import current, update
 from etl.core.config import DEFAULT_BATCH_SIZE
 from etl.core.reconnect import TransferSession, UnsafeResume, disconnected
 from etl.extract.aggregates import read_aggregates
@@ -48,6 +49,7 @@ def load_batches(source, db, run, day, row_count,
                 number(row_count), number(batch_size), number(batch_count))
     process = psutil.Process()
     for index, offset in enumerate(range(0, row_count, batch_size), start=1):
+        update(batch=f"{index}/{batch_count}", stage="EXTRACT")
         batch = f"Batch {index}/{batch_count}"
         timings = {}
         extract_memory = load_memory = None
@@ -145,6 +147,7 @@ def load_batches(source, db, run, day, row_count,
                 raise
 
         loaded = offset + metrics.row_count
+        update(loaded=loaded)
         percent = f"{loaded * 100 / row_count:.2f}".replace(".", ",")
         memory = f"{metrics.memory_mb:.2f} MiB" if metrics.memory_mb is not None else "N/A"
         duration = seconds(metrics.duration_seconds) if metrics.duration_seconds is not None else "N/A"
@@ -200,6 +203,7 @@ def load_snapshot(source, db, day, run, batch_size, on_batch=None):
     try:
         with timed("MySQL | COUNT dan SUM"):
             row_count, total = read_aggregates(source)
+        update(count=row_count)
         run.source = (row_count, total, batch_size, (row_count + batch_size - 1) // batch_size)
         _prepare(db, run, day, timed)
         for metrics in load_batches(source, db, run, day, row_count, batch_size, totals=totals):
@@ -245,13 +249,17 @@ def _prepare(db, run, day, timed):
 def _publish(db, run, day, timed):
     """Tahap internal dicatat di Python agar lokasi kegagalan bertahan sesudah rollback."""
     run.stage = "VALIDATE_BATCHES"
+    update(stage=run.stage)
     with timed("Validasi batch_runs"):
         batches = validate_batches(db, run, day)
     run.error = batches.error
     if not run.error:
         run.stage = "VALIDATION"
+        update(stage=run.stage)
         with timed("Validasi agregat staging"):
             run.totals = validate_staging(db, run.batch_id, day)
+            if current() is not None and isinstance(batches.source_count, int):
+                update(difference=batches.source_count - run.totals.count)
             run.error = run.totals.mismatch(batches)
     if run.error:
         run.validation = "FAILED"
@@ -259,13 +267,16 @@ def _publish(db, run, day, timed):
     else:
         run.validation = "SUCCESS"
         run.stage = "ATTACH_PARTITION"
+        update(stage=run.stage)
         with timed("Pemasangan partisi"):
             attach_partition(db, day)
         run.stage = "RENAME_PARTITION"
+        update(stage=run.stage)
         with timed("Perubahan nama partisi"):
             rename_partition(db, day)
         run.partition = "SUCCESS"
         run.stage = "FINALIZE_MONITORING"
+        update(stage=run.stage)
     with timed("Pembaruan akhir monitoring"):
         run.finish(db)
 

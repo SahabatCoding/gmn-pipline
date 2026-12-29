@@ -213,3 +213,64 @@ Jalankan tes berikut pada database uji dengan hak `CREATEDB`. Tes integrasi mema
 ```powershell
 python -m pytest -v tests/unit/test_retry_policy.py tests/integration/test_cleanup_retry.py
 ```
+
+### Tahap 10 - Logging permanen dan alarm PIC
+
+Jalankan kembali [sql/schema.sql](sql/schema.sql) di `datamart_dev` untuk menambahkan `etl_monitoring.notification_logs`. Salin pengaturan yang diperlukan dari [.env.example](.env.example) ke `.env` lokal. Notifikasi nonaktif secara bawaan. Logging terminal dan file tetap berjalan.
+
+#### Menelusuri eksekusi
+
+Setiap pemanggilan `staging.py` memiliki satu `execution_id` sejak sebelum koneksi pertama. Gunakan ID tersebut untuk mencari seluruh rangkaian percobaan. UUID transfer dapat berubah saat retry penuh. Setiap proses menggunakan nama file berisi jenis log, tanggal, ID eksekusi tanpa tanda hubung, dan nomor urut.
+
+| Lokasi bawaan | Isi | Retensi |
+| --- | --- | --- |
+| `logs/pipeline/` | Tahap ETL, progres, RAM, durasi, dan hasil akhir | 30 hari |
+| `logs/error/` | ERROR dan CRITICAL | 90 hari |
+| `logs/notification/` | Keputusan alarm, pengiriman, dan sinkronisasi | 90 hari |
+
+Atur `APP_ENV` sesuai lingkungan dan `LOG_DIRECTORY` ke direktori yang dapat ditulis. Gunakan direktori kerja yang konsisten untuk jalur relatif. `LOG_LEVEL` menerima DEBUG, INFO, WARNING, ERROR, atau CRITICAL. Nilai awal INFO. File UTF-8 berganti saat hari berubah atau akan melewati `LOG_MAX_SIZE_MB` (50 MB). Saat membuka file baru, aplikasi memeriksa usia arsip jenis tersebut berdasarkan tanggal nama file. Atur `LOG_RETENTION_DAYS`, `ERROR_LOG_RETENTION_DAYS`, dan `NOTIFICATION_LOG_RETENTION_DAYS` dalam hari. Jika penulisan gagal, periksa peringatan terminal dan ruang disk.
+
+#### Mengaktifkan satu kanal
+
+1. Pilih `NOTIFICATION_CHANNEL=TELEGRAM` dan isi `TELEGRAM_BOT_TOKEN` serta `TELEGRAM_CHAT_ID`. Untuk email pilih `NOTIFICATION_CHANNEL=EMAIL`, lalu isi `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, dan `SMTP_TO`. Server SMTP harus mendukung STARTTLS.
+2. Pastikan penerima dan lingkungan sesuai. Aktifkan `NOTIFICATION_ENABLED=true` hanya jika pengiriman sungguhan diizinkan. Simpan rahasia di lingkungan lokal. Batasi akses ke file log dan antrean.
+3. `NOTIFY_ON_SUCCESS=false` menonaktifkan pesan sukses rutin. `NOTIFY_ON_RECOVERY=true` mengirim satu pemberitahuan ketika proses pulih. Lock sibuk dan partisi yang sudah selesai tidak menghasilkan alarm baru.
+
+Alarm kegagalan mengikuti keputusan akhir ETL setelah sesi transfer ditutup. Gangguan yang masih dalam proses retry cukup dicatat. Kegagalan pengiriman tidak mengubah kode keluar, status ETL, atau jumlah transfer. Pesan tidak menyertakan nominal pinjaman. Proses yang mati mendadak hanya dapat melaporkan temuan ketika aplikasi berjalan kembali.
+
+#### Antrean dan riwayat
+
+Antrean SQLite berada di `data/notification_queue/queue.sqlite3` relatif terhadap akar proyek. Proses yang berbagi file ini menggunakan klaim atomik. Jalankan instans untuk lingkungan dan penerima yang sama pada penyimpanan yang sama. Antrean lokal tidak mengoordinasikan server berbeda. PostgreSQL boleh tidak tersedia saat alarm dikirim.
+
+Nilai bawaan `NOTIFICATION_TIMEOUT_SECONDS=10` mengatur timeout operasi jaringan. `NOTIFICATION_MAX_ATTEMPTS=3` mencakup kiriman pertama per putaran. `NOTIFICATION_COOLDOWN_MINUTES=60` membatasi pengulangan insiden yang sama. Saat notifikasi dinonaktifkan, antrean lama tidak dikirim. Saat aktif, aplikasi memeriksa antrean setelah ETL berakhir.
+
+| Status | Makna |
+| --- | --- |
+| PENDING | Menunggu pengiriman atau belum ada konfirmasi kanal. |
+| SENT | Kanal mengonfirmasi penerimaan. Jika sinkronisasi gagal, hanya riwayat yang dikirim ulang ke PostgreSQL. |
+| FAILED | Seluruh percobaan putaran ini gagal. Pekerjaan yang belum terselesaikan dapat dicoba lagi pada eksekusi berikutnya. |
+
+Periksa antrean lokal dari folder proyek dengan perintah baca berikut.
+
+```powershell
+python -c "import sqlite3; db=sqlite3.connect('file:data/notification_queue/queue.sqlite3?mode=ro', uri=True); print(db.execute('SELECT delivery_id, event_type, status, attempt_count, claimed, resolved, dirty FROM deliveries ORDER BY created_at DESC LIMIT 20').fetchall())"
+```
+
+`dirty=1` berarti riwayat menunggu sinkronisasi. `resolved=1` menandai insiden yang sudah pulih. Jika proses mati ketika `claimed=1`, periksa penerimaan di kanal PIC dan log sebelum tindakan manual. Aplikasi tidak mengambil ulang klaim tersebut secara otomatis. Timeout setelah kanal menerima pesan bisa menyebabkan kiriman ganda saat percobaan berikutnya. Telegram dan SMTP tidak memberi jaminan pengiriman tepat satu kali.
+
+```sql
+SELECT delivery_id, execution_id, monitoring_id, channel, event_type, status,
+       attempt_count, error_message, sent_at, created_at
+FROM etl_monitoring.notification_logs
+ORDER BY created_at DESC LIMIT 20;
+```
+
+#### Pengujian
+
+Gunakan database uji dengan hak `CREATEDB`. Tes mengisolasi direktori log dan antrean, serta menggunakan simulasi Telegram dan SMTP.
+
+```powershell
+python -m pytest -v tests/unit/test_logging.py tests/unit/test_notification.py
+python -m pytest -v tests/integration/test_notification_database.py
+python -m pytest -v
+```
