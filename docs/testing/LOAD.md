@@ -45,6 +45,29 @@ Memakai database uji · Prioritas tinggi
 | `CPY_001` | 1 | Ada kunci ganda pada kelompok kedua | Hanya 20 baris dari kelompok pertama yang tersisa di tabel sementara. |
 | `CPY_002` | 1 | Data selesai disalin, tetapi penulisan status sukses gagal | Program membatalkan salinan kelompok itu agar data dan status tetap sesuai. |
 
+## [test_outstanding_gadai.py](../../tests/load/test_outstanding_gadai.py)
+
+Tahap 12 menguji skema PostgreSQL `bronze_promas.outstanding_gadai` secara terpisah dari pipeline `trans_gadai`. Fixture `isolated` memerlukan hak CREATEDB di server PostgreSQL uji dan membuat database sementara per kasus. Data sintetis hanya masuk ke database tersebut. Fixture menghapusnya setelah tes, termasuk saat pemeriksaan gagal.
+
+```powershell
+python -m pytest -v -s tests/load/test_outstanding_gadai.py
+```
+
+Urutan tabel terdiri dari `batch_id`, `as_of_date`, `"idGadai"` dan [77 kolom bisnis](https://github.com/SahabatCoding/gmn-pipline/blob/c312b78b966d731b19235241c3c908dbd8719b4a/docs/tahap-11/mapping.md). Tahap 12 menetapkan `trans_payctrl.idGadai` sebagai sumber ID teknis. Nominal memakai NUMERIC tanpa skala tetap sampai batas presisi disepakati. Tipe hasil ekspresi MySQL serta arti nominal `stle` dan `stleBuyback` masih perlu dikonfirmasi. Keunikan `"noSbg"` per tanggal belum ditetapkan karena aturan bisnis dan kesetaraan kolasi sumber belum terkonfirmasi.
+
+| ID | Kasus | Kondisi dan tindakan | Bukti yang diharapkan |
+|---|---:|---|---|
+| `OSG_001` | 1 | Bandingkan katalog induk dan staging dengan daftar kolom | 80 nama, posisi, tipe dan aturan NULL cocok. Induk memiliki LIST, PK dan FK yang sesuai. |
+| `OSG_002` | 1 | Terapkan ulang skema setelah menyimpan data di kedua tabel | Baris pada trans_gadai dan outstanding_gadai tetap utuh. |
+| `OSG_003` | 1 | COPY dua baris lengkap ke staging, pasang dan ganti nama partisi | Katalog mencatat partisi. Seluruh nilai cocok, COUNT 2 dan SUM pokokAwal 3.500.000,75. |
+| `OSG_004` | 1 | Bandingkan staging kosong dengan dua pokok NULL | COUNT berubah dari 0 ke 2. SUM tetap NULL, termasuk setelah pemasangan. |
+| `OSG_005` | 5 | Kosongkan masing-masing kolom wajib di staging | PostgreSQL menolak NULL pada kolom yang diuji. |
+| `OSG_006` | 1 | Ulangi ID dengan noSbg berbeda pada hari yang sama | PK menolak duplikat dan menyisakan satu baris. |
+| `OSG_007` | 1 | Gunakan ID yang sama untuk dua tanggal | Setiap partisi memuat satu baris. |
+| `OSG_008` | 1 | Simpan noSbg berulang, variasi kapitalisasi dan dua NULL | Semua nilai utuh. Catat jumlah kode berbeda menurut kolasi lokal. |
+| `OSG_009` | 1 | Masukkan UUID yang tidak ada di monitoring setelah partisi terpasang | FK pada induk menolak UUID. LIKE INCLUDING ALL tidak menyalin FK ke staging mandiri. |
+| `OSG_010` | 1 | Pasang staging yang memuat tanggal di luar batas partisi | Pemasangan gagal. Savepoint memulihkan transaksi, induk kosong dan staging tetap berisi satu baris. |
+
 ## [test_partition.py](../../tests/load/test_partition.py)
 
 Memakai database uji · Prioritas tinggi

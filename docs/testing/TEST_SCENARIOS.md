@@ -37,7 +37,7 @@ Satu ID seperti `TRF_001` mewakili satu fungsi tes. Fungsi itu dicoba dengan 0, 
 |---|---:|---:|---:|---:|---|
 | [Core](CORE.md) | 29 | 56 | 32 | 88 | LCK-01, CON-01 |
 | [Extract](EXTRACT.md) | 3 | 0 | 3 | 3 | EXT-01, EXT-02 |
-| [Load](LOAD.md) | 9 | 0 | 17 | 17 | — |
+| [Load](LOAD.md) | 19 | 0 | 31 | 31 | — |
 | [Validation](VALIDATION.md) | 4 | 0 | 6 | 6 | VAL-01, NUM-01 |
 | [Monitoring](MONITORING.md) | 9 | 0 | 12 | 12 | — |
 | [Recovery](RECOVERY.md) | 30 | 29 | 47 | 76 | REC-01, RST-01 |
@@ -45,7 +45,7 @@ Satu ID seperti `TRF_001` mewakili satu fungsi tes. Fungsi itu dicoba dengan 0, 
 | [Pipelines](PIPELINES.md) | 11 | 6 | 22 | 28 | — |
 | [E2E](E2E.md) | 1 | 0 | 1 | 1 | MAP-01 |
 | [Performance](PERFORMANCE.md) | 0 | 0 | 0 | 0 | PRF-01 |
-| **Total** | **109** | **104** | **146** | **250** | **11** |
+| **Total** | **119** | **104** | **160** | **264** | **11** |
 
 Kode seperti `EXT-01` menandai usulan pengujian yang belum lengkap. Tanda — berarti audit belum mencatat kekurangan di bagian itu. P0 diprioritaskan karena data bisa salah, P1 berkaitan dengan ketahanan proses, dan P2 mencakup kecepatan atau layanan luar.
 
@@ -97,6 +97,6 @@ Untuk membandingkan hasil dengan indeks, jalankan suite lengkap tanpa filter dan
 
 Lihat [panduan menambah dan memperbarui tes](../../AGENTS.md) saat mengubah kode.
 
-## Tes pilihan di luar 250 kasus rutin
+## Tes pilihan di luar 264 kasus rutin
 
 [E2E_002 di panduan E2E](E2E.md#e2e_002--telegram-setelah-tiga-percobaan-ulang-gagal) menguji notifikasi setelah tiga percobaan ulang gagal. Jalankan file secara eksplisit. Pesan Telegram asli hanya dikirim jika opsi `--send-test-telegram` ditambahkan.
