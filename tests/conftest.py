@@ -1,4 +1,15 @@
+from collections import Counter
+from datetime import datetime
+
 import pytest
+
+from tests.support.database import isolated as isolated
+from tests.support.staging import db as db
+
+
+def pytest_addoption(parser):
+    parser.addoption("--send-test-telegram", action="store_true",
+                     help="Kirim satu pesan [TES] hanya dari tests/e2e/live_telegram.py.")
 
 
 @pytest.fixture
@@ -22,3 +33,30 @@ def isolate_notifications(monkeypatch, tmp_path):
     monkeypatch.setenv("NOTIFICATION_ENABLED", "false")
     monkeypatch.setenv("LOG_DIRECTORY", str(tmp_path / "logs"))
     monkeypatch.setattr("etl.notifications.queue.DIRECTORY", tmp_path / "queue")
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Simpan satu hasil per kasus, termasuk kegagalan setup atau teardown."""
+    if config.option.collectonly:
+        return
+    results = {}
+    for status in ("passed", "skipped", "xfailed", "xpassed", "failed", "error"):
+        for report in terminalreporter.stats.get(status, ()):
+            results[report.nodeid] = status
+    if not results:
+        return
+    directory = config.rootpath / "report"
+    directory.mkdir(exist_ok=True)
+    path = directory / f"{datetime.now():%Y%m%d_%H%M%S_%f}_pytest.md"
+    totals = Counter(results.values())
+    lines = [
+        "# Hasil pytest GMN", "",
+        f"Kode keluar {int(exitstatus)} · {len(results)} kasus · "
+        + " · ".join(f"{count} {status}" for status, count in totals.items()),
+        "", "| Kasus | Hasil |", "|---|---|",
+    ]
+    for node, status in sorted(results.items()):
+        label = node.replace("|", "&#124;")
+        lines.append(f"| `{label}` | {status} |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    terminalreporter.write_line(f"Laporan pytest: {path}")
