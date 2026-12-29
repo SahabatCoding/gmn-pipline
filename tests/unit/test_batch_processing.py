@@ -53,6 +53,7 @@ def test_measurement_order(monkeypatch):
 
 
 def test_custom_batch_size(monkeypatch, caplog):
+    monkeypatch.setattr(pipeline, "check_startup", Mock())
     caplog.set_level("INFO")
     clock = iter(range(100))
     monkeypatch.setattr(progress, "perf_counter", lambda: next(clock))

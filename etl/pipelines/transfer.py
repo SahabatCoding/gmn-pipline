@@ -25,6 +25,7 @@ from etl.monitoring.metrics import batch_metrics, complete_metrics, rss
 from etl.monitoring.progress import number, seconds, stage, summarize
 from etl.monitoring.resume import inspect_run, staging_oid, verify_batch, verify_final
 from etl.monitoring.transfer_runs import monitor_run, safe_error
+from etl.recovery.startup import check_startup
 from etl.validation.aggregates import validate_staging
 from etl.validation.batches import validate_batches
 
@@ -154,10 +155,21 @@ def load_batches(source, db, run, day, row_count,
 
 
 @contextmanager
-def transfer_session(db):
+def transfer_session(db, startup_day=None):
     """Ambil lock sebelum membuka MySQL. Pemanggil menentukan kapan pemeriksaan uji selesai."""
     with nullcontext() if isinstance(db, TransferSession) else advisory_lock(db):
-        yield partial(_transfer, db)
+        if startup_day is not None:
+            check_startup(db, startup_day)
+        checked = startup_day
+
+        def run(source, day, *args, **kwargs):
+            nonlocal checked
+            if checked != day or checked is None:
+                check_startup(db, day)
+            checked = None
+            return _transfer(db, source, day, *args, **kwargs)
+
+        yield run
 
 
 def transfer(source, db, day, on_batch=None, *, batch_size=DEFAULT_BATCH_SIZE, batch_id=None):

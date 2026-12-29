@@ -76,8 +76,8 @@ Setiap transfer `trans_gadai` mencoba mengambil advisory lock PostgreSQL tingkat
 
 | Kode keluar | Hasil |
 | --- | --- |
-| 0 | Transfer berhasil |
-| 1 | Kesalahan teknis atau validasi berbeda |
+| 0 | Transfer berhasil atau partisi tanggal tersebut sudah selesai dan terverifikasi |
+| 1 | Startup memblokir transfer, terjadi kesalahan teknis, atau validasi berbeda |
 | 2 | Transfer lain memegang lock. Proses langsung berhenti tanpa membuka MySQL atau menulis data. |
 
 Lock tetap dipegang selama transaksi batch dan dilepaskan pada sesi yang sama setelah status akhir dicatat. Saat tes transfer langsung, lock juga melindungi rollback dan pemeriksaan sisa data. Laporan mencatat hasil pelepasannya.
@@ -162,3 +162,19 @@ Setiap sesi memeriksa `datamart_dev` dan mengambil advisory lock `1001` sebelum 
 Pemulihan hanya berlaku dalam proses Python yang sama. Pemanggil yang meminjamkan koneksi PostgreSQL langsung, termasuk tes dengan transaksi luar, tetap mengendalikan sesi dan rollback sendiri.
 
 Jalankan `python -m pytest -v tests/integration/test_reconnect.py` dengan akun PostgreSQL uji yang memiliki hak `CREATEDB`. Tes memakai cursor sumber simulasi dan sesi PostgreSQL nyata di database sementara. Laporan tersimpan di `report/*_reconnect.md`. Gunakan konfigurasi database uji untuk menjalankan seluruh suite dengan `python -m pytest -v`.
+
+### Tahap 8 - Startup Recovery
+
+Setiap kali `staging.py` dijalankan, Python memeriksa PostgreSQL setelah memperoleh lock 1001 dan sebelum membuka MySQL. Karena semua tanggal memakai staging yang sama, pemeriksaan mencakup transfer RUNNING dari tanggal lain. Monitoring mandiri SOURCE_ONLY diabaikan.
+
+| Kondisi | Keputusan |
+| --- | --- |
+| Tidak ada pekerjaan tertinggal dan tanggal tujuan masih tersedia | Mulai transfer baru. |
+| Transfer lama terbukti terputus | Tandai monitoring dan batch RUNNING yang terkonfirmasi batal sebagai FAILED dalam satu transaksi, lalu berhenti. Cari tahap STARTUP_RECOVERY di monitoring. |
+| Seluruh batch berhasil dan agregat staging cocok | Laporkan siap finalisasi dan berhenti. Staging tetap utuh. |
+| Partisi tujuan dan hasil transfer sudah terverifikasi | Laporkan sudah selesai tanpa membaca ulang MySQL. |
+| Bukti tidak konsisten atau pemilik staging tidak dapat dipastikan | Hentikan proses tanpa mengubah status. Staging kosong juga memblokir transfer baru. |
+
+Recovery mempertahankan batch SUCCESS dan tidak menjalankan ulang COPY atau memasang partisi. Jika koneksi putus saat COMMIT recovery, proses berhenti. Startup berikutnya memeriksa ulang data PostgreSQL.
+
+Untuk menguji restart, gunakan PostgreSQL uji dengan hak `CREATEDB` dan jalankan `python -m pytest -v tests/unit/test_startup_recovery.py tests/integration/test_startup_recovery_database.py`. Tes menutup sesi sumber gangguan di database sementara dan memeriksa hasilnya dari sesi lain.

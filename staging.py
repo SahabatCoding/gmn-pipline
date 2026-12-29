@@ -13,6 +13,7 @@ from etl.core.logger import configure_logging
 from etl.core.reconnect import managed_session
 from etl.extract.snapshot import open_snapshot
 from etl.pipelines.transfer import transfer_session
+from etl.recovery.startup import AlreadyComplete
 
 
 def main():
@@ -28,7 +29,7 @@ def main():
     settings = load_settings()
     try:
         batch_size = get_batch_size(settings)
-        with managed_session(settings, connect_datamart) as db, transfer_session(db) as run:
+        with managed_session(settings, connect_datamart) as db, transfer_session(db, day) as run:
             with connect_mysql(database_config(settings, "MYSQL")) as mysql_db:
                 source = open_snapshot(mysql_db)
                 # Ping saat hasil SELECT masih dibaca dapat mengganggu cursor tanpa buffer.
@@ -38,6 +39,9 @@ def main():
                     and mysql_db.in_transaction
                 )
                 batch_id, matches = run(source, day, batch_size=batch_size)
+    except AlreadyComplete as result:
+        print(result)
+        return 0
     except TransferBusy:
         return 2
     except (ValueError, RuntimeError) as error:
