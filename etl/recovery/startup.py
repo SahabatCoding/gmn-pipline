@@ -6,6 +6,7 @@ from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
+from etl.core.logger import update
 from etl.load.partition import partition_name
 from etl.monitoring.resume import staging_oid
 from etl.validation.aggregates import validate_staging
@@ -278,6 +279,12 @@ def retry_candidate(db, day):
     run = leaves[0]
     require(run["cleanup_status"] is None and run["cleanup_at"] is None,
             "Catatan pengganti cleanup tidak ditemukan.")
+    root = run
+    while root["retry_of_id"] is not None:
+        root = records[root["retry_of_id"]]
+    update(root=root["batch_id"], monitoring=run["id"], batch_id=run["batch_id"],
+           count=run["source_count"], stage=run["current_stage"],
+           retry=run["finalization_retry_count"] or run["retry_count"])
     logger.info("Startup retry | %s | %s | tahap %s | status %s | staging ada=%s",
                 day, run["batch_id"], run["current_stage"], run["status"], oid is not None)
     require(run["staging_oid"] == oid, "OID staging berbeda dari monitoring.")
@@ -323,6 +330,7 @@ def retry_evidence(db, run):
     totals = validate_staging(db, run["batch_id"], run["as_of_date"])
     require(not totals.wrong_uuid and not totals.wrong_date and totals.count == loaded,
             "UUID, tanggal atau COUNT staging tidak cocok.")
+    update(loaded=loaded)
     complete = loaded == run["source_count"]
     if complete:
         require(totals.total == run["source_sum"], "SUM akhir staging berbeda dari sumber.")

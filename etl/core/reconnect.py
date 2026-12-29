@@ -8,6 +8,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 
 from etl.core.advisory_lock import advisory_lock
+from etl.core.logger import update
 from etl.core.config import reconnect_config
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ class TransferSession:
                 logger.error("Verifikasi gagal, transfer dihentikan | %s", step)
                 raise
             else:
+                update(recovered=True)
                 logger.info("Reconnect dan pemeriksaan berhasil | %s", step)
                 return result
 
