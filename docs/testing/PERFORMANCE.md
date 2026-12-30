@@ -24,6 +24,14 @@ python -m pytest -v -s tests/pipelines/test_outstanding_gadai.py -m performance
 
 Laporan memisahkan agregasi, SELECT, fetch, COPY dan COMMIT. Total diukur dari awal persiapan staging hingga koneksi ditutup. Jangan menambahkan waktu load ke `Result.elapsed` milik extract karena callback sudah termasuk. RSS diambil dari proses Python setelah fetch dan setelah commit. Angka ini menunjukkan sampel memori proses, bukan pemakaian server. Pembuatan data sintetis, pemeriksaan ulang 80 kolom dan cleanup berada di luar timer transfer.
 
+## Publikasi partisi outstanding
+
+[OPF_003](../../tests/pipelines/test_outstanding_finalization.py) menambahkan satu kasus beban di Pipelines. Gunakan 10 batch berisi masing-masing 1.000 baris. Harapkan COUNT 10.000 dan SUM 50.005.000 melalui induk, dengan 80 kolom cocok per ID. Laporan mencatat waktu lock, katalog, validasi, ATTACH, RENAME, verifikasi, COMMIT, total finalisasi dan total transfer. Total transfer sudah mencakup finalisasi.
+
+```powershell
+python -m pytest -v -s tests/pipelines/test_outstanding_finalization.py -m performance
+```
+
 ## Apa yang masih perlu diuji?
 
 **PRF-01 · P2 · Baru diuji sebagian**

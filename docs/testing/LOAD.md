@@ -88,6 +88,16 @@ python -m pytest -v tests/load/test_outstanding_copy.py
 
 OCP_005 memakai objek tiruan. Lima belas kasus lainnya menggunakan PostgreSQL sementara. Untuk uji dua database lihat [alur outstanding](PIPELINES.md#transfer-outstanding-tahap-14).
 
+## [test_outstanding_partition.py](../../tests/load/test_outstanding_partition.py)
+
+Tahap 15 memakai [DDL outstanding](../../etl/load/outstanding_partition.py) di dalam transaksi pemanggil. Gunakan fixture lokal tahap 14. Jalankan `python -m pytest -v tests/load/test_outstanding_partition.py`.
+
+| ID | Kasus | Bukti yang diperiksa |
+|---|---:|---|
+| OPA_001 | 5 | Induk atau staging hilang, nama terpakai, tanggal sudah terpasang dengan nama lain, atau staging sudah terpasang. Katalog tetap sama. |
+| OPA_002 | 1 | Semua baris memakai UUID tanpa referensi monitoring. Publikasi ditolak dan data tetap tersedia. |
+| OPA_003 | 2 | Verifikasi menolak OID atau batas tanggal yang keliru setelah rename. |
+
 ## [test_partition.py](../../tests/load/test_partition.py)
 
 Memakai database uji · Prioritas tinggi

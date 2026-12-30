@@ -1,6 +1,8 @@
 from collections import Counter
 from datetime import datetime
 
+import subprocess
+
 import pytest
 
 from tests.support.database import isolated as isolated
@@ -70,6 +72,12 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     for node, status in sorted(results.items()):
         label = node.replace("|", "&#124;")
         lines.append(f"| `{label}` | {status} |")
+    if any("test_OPF_" in node or "test_OPA_" in node for node in results):
+        args = subprocess.list2cmdline(config.invocation_params.args)
+        lines.extend(["", "## Sesi tahap 15", "", f"Perintah `python -m pytest {args}`", "",
+                      " / ".join(f"{status} {totals[status]}" for status in
+                                 ("passed", "failed", "error", "skipped")), "",
+                      "Durasi transfer dan finalisasi tidak mencakup setup dan cleanup fixture."])
     for node, notes in sorted(extract_notes.items()):
         lines.extend(["", f"## {node}", ""])
         lines.extend(f"- {note}" for note in notes)

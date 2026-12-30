@@ -1,6 +1,7 @@
-"""Transfer snapshot outstanding hingga staging tervalidasi. Tidak memasang partisi."""
+"""Transfer outstanding ke staging dengan opsi publikasi partisi harian."""
 
 import logging
+from contextlib import closing
 from dataclasses import dataclass
 from time import perf_counter
 from uuid import UUID
@@ -9,6 +10,7 @@ import psutil
 
 from etl.extract.outstanding_gadai import Batch, Result, extract, position_day
 from etl.load.outstanding_gadai import copy_batch, create_staging
+from etl.pipelines.outstanding_finalization import Publication, finalize
 from etl.validation.outstanding_gadai import Destination, validate_staging
 
 logger = logging.getLogger(__name__)
@@ -25,21 +27,22 @@ class LoadBatch:
 @dataclass(frozen=True)
 class TransferResult:
     source: Result
-    destination: Destination
+    destination: Destination | None
     batches: int
     fetch_seconds: float
     copy_seconds: float
     commit_seconds: float
     elapsed: float
     peak_rss_mb: float
+    publication: Publication | None = None
 
     @property
     def rows_per_second(self):
-        return self.destination.count / self.elapsed if self.elapsed else 0.0
+        return self.source.source_count / self.elapsed if self.elapsed else 0.0
 
 
 def transfer(connect_mysql, connect_postgres, batch_id, *, batch_size, as_of_date=None,
-             zone=None, on_batch=None):
+             zone=None, on_batch=None, publish=False):
     """Kedua factory harus menyediakan sesi baru milik transfer. on_batch menerima metrik saja."""
     if not isinstance(batch_id, UUID):
         raise ValueError("batch_id harus berupa UUID")
@@ -52,7 +55,7 @@ def transfer(connect_mysql, connect_postgres, batch_id, *, batch_size, as_of_dat
     fetch_time = copy_time = commit_time = peak = 0.0
     stage = "persiapan staging"
     try:
-        with connect_postgres() as db:
+        with closing(connect_postgres()) as db:
             create_staging(db, day)
 
             def consume(rows, info):
@@ -76,16 +79,24 @@ def transfer(connect_mysql, connect_postgres, batch_id, *, batch_size, as_of_dat
 
             stage = "extract"
             source = extract(connect_mysql, consume, batch_size=batch_size, as_of_date=day)
-            stage = "validasi staging"
-            dest = validate_staging(db, batch_id, source)
+            publication = None
+            if publish:
+                stage = "finalisasi"
+                publication = finalize(db, batch_id, source)
+                dest = publication.destination
+            else:
+                stage = "validasi staging"
+                dest = validate_staging(db, batch_id, source)
     except Exception as error:
-        logger.error("Transfer outstanding dihentikan pada %s (%s)", stage, type(error).__name__)
+        logger.error("Transfer outstanding dihentikan pada %s (%s) | total %.6f s",
+                     stage, type(error).__name__, perf_counter() - started)
         raise
 
     result = TransferResult(source, dest, batches, fetch_time, copy_time, commit_time,
-                            perf_counter() - started, max(peak, source.peak_rss_mb))
-    logger.info("Staging tervalidasi | %d batch | fetch %.4f s | COPY %.4f s | COMMIT %.4f s "
+                            perf_counter() - started, max(peak, source.peak_rss_mb), publication)
+    logger.info("%s | %d batch | fetch %.4f s | COPY %.4f s | COMMIT %.4f s "
                 "| total %.4f s | %.1f baris/s | RSS maks %.2f MB",
+                publication.status if publication else "Staging tervalidasi",
                 batches, fetch_time, copy_time, commit_time, result.elapsed,
                 result.rows_per_second, result.peak_rss_mb)
     return result
