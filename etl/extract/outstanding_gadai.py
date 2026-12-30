@@ -1,14 +1,12 @@
 """Baca outstanding gadai per batch pada satu snapshot MySQL, tanpa menulis tujuan."""
 
 import logging
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from time import perf_counter
 
-import mysql.connector
 import psutil
 
 from etl.extract.snapshot import open_snapshot
@@ -77,7 +75,7 @@ def read_sql():
     return SQL_PATH.read_text(encoding="utf-8").strip().removesuffix(";")
 
 
-def _stream(cursor, size, consume, started):
+def _stream(cursor, size, consume, started, expected):
     """Pertahankan baris pertama agar pengukuran latensi tidak mengubah isi batch."""
     process = psutil.Process()
     peak = process.memory_info().rss / 1024**2
@@ -96,6 +94,10 @@ def _stream(cursor, size, consume, started):
         else:
             rows = cursor.fetchmany(size)
         duration = perf_counter() - fetch_start
+        # Driver dapat mengembalikan sisa buffer setelah koneksi putus.
+        # Jangan teruskan batch terpotong ke pemanggil yang melakukan COMMIT.
+        if len(rows) != min(size, expected - count):
+            raise ValueError("COUNT atau SUM berbeda: ukuran batch tidak sesuai snapshot")
         if not rows:
             break
         for row in rows:
@@ -154,7 +156,7 @@ def extract(connect, consume, *, batch_size, as_of_date=None, zone=None):
                 if tuple(cursor.column_names) != COLUMNS:
                     raise ValueError("Alias atau urutan 78 kolom tidak sesuai")
                 stage = "fetch"
-                count, total, latency, peak = _stream(cursor, batch_size, consume, mark)
+                count, total, latency, peak = _stream(cursor, batch_size, consume, mark, expected)
                 stage = "rekonsiliasi"
                 delta = None if source_sum is None or total is None else source_sum - total
                 logger.info("Detail COUNT %s SUM %s | selisih COUNT %s SUM %s",
@@ -164,10 +166,11 @@ def extract(connect, consume, *, batch_size, as_of_date=None, zone=None):
             except BaseException:
                 # Penutupan sesi membatalkan snapshot jika koneksi sudah putus.
                 # Jangan timpa penyebab awal dengan error hasil yang belum dibaca.
-                with suppress(mysql.connector.Error):
-                    db.rollback()
-                with suppress(mysql.connector.Error):
-                    cursor.close()
+                for cleanup in (db.rollback, cursor.close):
+                    try:
+                        cleanup()
+                    except Exception as error:
+                        logger.warning("Pembersihan sesi MySQL gagal (%s)", type(error).__name__)
                 raise
             else:
                 cursor.close()
