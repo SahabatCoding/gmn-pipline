@@ -2,7 +2,15 @@
 
 [← Panduan utama](TEST_SCENARIOS.md)
 
-**Belum ada tes otomatis untuk beban besar.** Durasi menjalankan semua tes mencakup waktu membuat database uji. Angka itu tidak menunjukkan berapa lama GMN memindahkan transaksi.
+**OSX_017** menguji extract MySQL lokal untuk 10.000 gadai sintetis dengan ukuran batch 1.000, 5.000 dan 10.000. Ketiga kasus dihitung di bagian [Extract](EXTRACT.md). Gunakan [tes outstanding](../../tests/extract/test_outstanding_gadai.py) setelah mengatur TEST_MYSQL_* khusus loopback.
+
+```powershell
+python -m pytest -v -s tests/extract/test_outstanding_gadai.py -m performance
+```
+
+Setiap kasus memakai data kontrol identik dengan COUNT 10.000 dan SUM 50.005.000. Harapkan 10, 2 dan 1 batch. Laporan memisahkan agregasi, execute detail, waktu dari awal SELECT sampai baris pertama, fetch per batch, RSS proses Python dan laju baris per detik. Waktu baris pertama mencakup execute. RSS maksimum berasal dari sampel yang teramati. Waktu extract mencakup koneksi dan pemrosesan konsumen, di luar setup dan cleanup fixture.
+
+Jika SQL ditolak sebelum data diterima, laporkan kegagalan. Jangan gunakan durasi pytest atau cursor tiruan sebagai angka performa MySQL. PRF-01 tetap terbuka untuk verifikasi dan beban yang lebih besar.
 
 Misalnya, jika 10.000 baris selesai dalam 20 detik, kecepatan rata-rata adalah 500 baris per detik. Ini contoh perhitungan. Saat membandingkan dua ukuran kelompok, gunakan mesin dan data yang sama agar hasilnya bisa dibandingkan.
 
