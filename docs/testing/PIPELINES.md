@@ -32,6 +32,33 @@ python -m pytest -v -s tests/pipelines/test_outstanding_gadai.py -m performance
 
 Laporan pytest mencatat bukti batch, perbandingan agregat dan hasil pembersihan. Tes menghapus database buatan fixture setelah pemeriksaan lewat koneksi kedua.
 
+## Publikasi outstanding tahap 15
+
+Panggil `transfer(..., publish=True)` untuk memublikasikan snapshot setelah seluruh batch tersimpan. Tanpa opsi ini, tahap 14 tetap berhenti di staging dan `result.publication` bernilai `None`. [Finalisasi](../../etl/pipelines/outstanding_finalization.py) mengunci induk dan staging, memeriksa katalog dan UUID, lalu memvalidasi seluruh staging sekali dalam transaksi yang sama dengan ATTACH, RENAME dan verifikasi.
+
+- `PUBLISHED` pada `result.publication.status` berarti COMMIT terkonfirmasi. Lihat `name` dan `oid` untuk identitas partisi.
+- `EMPTY` berarti sumber kosong. Staging dipertahankan dan `result.destination` bernilai `None` karena tidak ada validasi tujuan. Periksa staging sebelum menjalankan transfer berikutnya.
+- `FAILED` dalam log berarti rollback terkonfirmasi. Pemanggil menerima exception asli. Jika COMMIT atau ROLLBACK tidak terkonfirmasi, pemanggil menerima `UnconfirmedPublication` dan log mencatat `UNCONFIRMED`. Periksa katalog sebelum mengambil tindakan. Tidak ada pengulangan otomatis.
+
+### [test_outstanding_finalization.py](../../tests/pipelines/test_outstanding_finalization.py)
+
+Gunakan lingkungan lokal tahap 14. Ambil bukti dari sesi pengamat sebelum fixture menghapus database sementara. Laporan sesi berada di `report/*_pytest.md`.
+
+```powershell
+python -m pytest -v -s tests/load/test_outstanding_partition.py tests/pipelines/test_outstanding_finalization.py -m "not performance"
+python -m pytest -v -s tests/pipelines/test_outstanding_finalization.py -m performance
+python -m pytest -v tests/load/test_outstanding_copy.py tests/pipelines/test_outstanding_gadai.py tests/pipelines/test_atomic_finalization.py
+```
+
+| ID | Kasus | Kondisi dan bukti |
+|---|---:|---|
+| OPF_001 | 4 | Dua hari dengan ID gadai sama. B gagal menulis saat validasi dan melihat katalog lama sebelum COMMIT. Setelah sukses kedua hari tersedia dan tanggal ulang ditolak. Error SQL saat ATTACH, RENAME atau verifikasi memulihkan staging dengan OID, COUNT, SUM dan partisi lama tetap sama. |
+| OPF_002 | 5 | Staging kosong dengan sumber positif, SUM, UUID, tanggal atau COUNT keliru. Tidak ada partisi baru. |
+| OPF_003 | 4 | Transfer lintas database. Sumber kosong memicu peringatan. SUM nol, NULL dan 10.000 baris diuji melalui induk dengan kontrol 80 kolom. |
+| OPF_004 | 2 | Simulasi hilangnya konfirmasi COMMIT atau ROLLBACK. Tidak ada percobaan kedua. |
+| OPF_005 | 3 | Gangguan extract, COPY atau konfirmasi COMMIT batch mencegah finalisasi. |
+| OPF_006 | 1 | Transaksi luar ditolak dan tetap aktif. |
+
 ## Bagaimana jika langkah terakhir gagal?
 
 Contoh dari tes `TXF_003` pada tabel `trans_gadai`.
