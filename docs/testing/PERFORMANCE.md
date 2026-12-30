@@ -14,6 +14,16 @@ Jika SQL ditolak sebelum data diterima, laporkan kegagalan. Jangan gunakan duras
 
 Misalnya, jika 10.000 baris selesai dalam 20 detik, kecepatan rata-rata adalah 500 baris per detik. Ini contoh perhitungan. Saat membandingkan dua ukuran kelompok, gunakan mesin dan data yang sama agar hasilnya bisa dibandingkan.
 
+## Transfer ke staging PostgreSQL
+
+[OST_003](../../tests/pipelines/test_outstanding_gadai.py) mengukur transfer lengkap 10.000 baris hingga validasi staging. Ukuran batch 1.000, 5.000 dan 10.000 menghasilkan 10, 2 dan 1 commit. Target COUNT 10.000 dan SUM 50.005.000. Ketiga kasus dihitung di Pipelines.
+
+```powershell
+python -m pytest -v -s tests/pipelines/test_outstanding_gadai.py -m performance
+```
+
+Laporan memisahkan agregasi, SELECT, fetch, COPY dan COMMIT. Total diukur dari awal persiapan staging hingga koneksi ditutup. Jangan menambahkan waktu load ke `Result.elapsed` milik extract karena callback sudah termasuk. RSS diambil dari proses Python setelah fetch dan setelah commit. Angka ini menunjukkan sampel memori proses, bukan pemakaian server. Pembuatan data sintetis, pemeriksaan ulang 80 kolom dan cleanup berada di luar timer transfer.
+
 ## Apa yang masih perlu diuji?
 
 **PRF-01 · P2 · Baru diuji sebagian**

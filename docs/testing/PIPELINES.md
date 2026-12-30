@@ -4,6 +4,34 @@
 
 *Pipeline* adalah urutan pekerjaan dari membaca sumber sampai menyediakan data untuk pengguna. GMN menyimpan perubahan dengan `COMMIT`. Jika terjadi kesalahan sebelum penyimpanan selesai, `ROLLBACK` membatalkan perubahan dalam transaksi itu.
 
+## Transfer outstanding tahap 14
+
+[Pengatur transfer](../../etl/pipelines/outstanding_gadai.py) menerima dua fungsi pembuka koneksi, satu UUID transfer, ukuran batch dan tanggal posisi. Sediakan koneksi baru untuk setiap pemanggilan. PostgreSQL harus dalam keadaan idle dengan autocommit nonaktif. Untuk H-1, berikan zona bisnis ke `zone`. Satu tanggal berlaku hingga akhir transfer.
+
+1. Periksa induk dan konflik staging atau partisi, lalu buat staging dalam transaksi persiapan.
+2. Baca 78 kolom dari satu snapshot MySQL. Sebelum COPY, periksa ukuran batch terhadap sisa COUNT. Hanya batch terakhir yang boleh lebih kecil.
+3. Tambahkan UUID dan tanggal, lalu COPY melalui daftar kolom eksplisit. Satu COMMIT untuk setiap batch. Callback `on_batch` hanya menerima metrik setelah commit terkonfirmasi.
+4. Setelah extract berhasil, periksa COUNT, SUM pokokAwal dan metadata di seluruh staging. Dua SUM NULL cocok dengan selisih NULL. Hasil sukses berarti staging tervalidasi. Tidak ada ATTACH, retry atau penghapusan otomatis oleh pipeline. Jika gagal, periksa staging dan status transaksi sebelum tindakan manual.
+
+### [test_outstanding_gadai.py](../../tests/pipelines/test_outstanding_gadai.py)
+
+Semua kasus berikut integrasi lintas database dengan fixture lokal sementara. Gunakan [konfigurasi MySQL tahap 13](EXTRACT.md#menjalankan-tes-lokal) dan [PostgreSQL lokal](LOAD.md#test_outstanding_copypy). Hanya sesi pembaca MySQL uji menyesuaikan ONLY_FULL_GROUP_BY. Jangan gunakan koneksi produksi.
+
+```powershell
+python -m pytest -v -s tests/pipelines/test_outstanding_gadai.py -m "not performance"
+python -m pytest -v -s tests/pipelines/test_outstanding_gadai.py -m performance
+```
+
+| ID | Kasus | Kondisi dan bukti akhir |
+|---|---:|---|
+| OST_001 | 2 | Bandingkan 80 kolom pada 100 dan 1.000 baris. Untuk ukuran 300, koneksi kedua melihat 300, 600, 900 lalu 1.000 baris. |
+| OST_002 | 4 | Sumber kosong, pokok seluruhnya NULL, campuran nol dan NULL, serta pecahan. Periksa COUNT, SUM dan data per ID. |
+| OST_003 | 3 | 10.000 baris dengan tiga ukuran batch. Periksa jumlah commit, seluruh nilai dan [metrik](PERFORMANCE.md). |
+| OST_004 | 1 | Setelah tiga commit pasang CHECK uji yang menolak baris baru. COPY keempat dibatalkan, 3.000 baris tetap terlihat dan batch kelima tidak dikirim. |
+| OST_005 | 1 | Tutup sesi MySQL sesudah commit pertama. Tolak pembacaan terpotong, sisakan dua baris dan jangan nyatakan staging valid. |
+
+Laporan pytest mencatat bukti batch, perbandingan agregat dan hasil pembersihan. Tes menghapus database buatan fixture setelah pemeriksaan lewat koneksi kedua.
+
 ## Bagaimana jika langkah terakhir gagal?
 
 Contoh dari tes `TXF_003` pada tabel `trans_gadai`.

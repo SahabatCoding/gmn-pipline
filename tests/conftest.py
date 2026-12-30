@@ -4,6 +4,7 @@ from datetime import datetime
 import pytest
 
 from tests.support.database import isolated as isolated
+from tests.support.database import outstanding_pg as outstanding_pg
 from tests.support.staging import db as db
 
 

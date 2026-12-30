@@ -68,6 +68,26 @@ Urutan tabel terdiri dari `batch_id`, `as_of_date`, `"idGadai"` dan [77 kolom bi
 | `OSG_009` | 1 | Masukkan UUID yang tidak ada di monitoring setelah partisi terpasang | FK pada induk menolak UUID. LIKE INCLUDING ALL tidak menyalin FK ke staging mandiri. |
 | `OSG_010` | 1 | Pasang staging yang memuat tanggal di luar batas partisi | Pemasangan gagal. Savepoint memulihkan transaksi, induk kosong dan staging tetap berisi satu baris. |
 
+## [test_outstanding_copy.py](../../tests/load/test_outstanding_copy.py)
+
+Tahap 14 memakai [loader outstanding](../../etl/load/outstanding_gadai.py). Staging bernama `bronze_promas.staging_outstanding_gadai` dan tetap terpisah dari induk setelah validasi. Gunakan server PostgreSQL lokal khusus tes dengan hak CREATEDB. Fixture `outstanding_pg` meminta `isolated` membuat database sementara, menerapkan skema dan menyediakan UUID monitoring sintetis. Koneksi kedua mengamati hasil transaksi.
+
+```powershell
+python -m pytest -v tests/load/test_outstanding_copy.py
+```
+
+| ID | Kasus | Kondisi dan hasil yang diharapkan |
+|---|---:|---|
+| OCP_001 | 1 | Staging memuat 80 kolom berurutan. COPY mempertahankan Unicode, teks panjang, karakter khusus, nol awal, tanggal, NULL dan pecahan. |
+| OCP_002 | 4 | Induk hilang, panjang, izin NULL atau nama kolom tidak sesuai. Persiapan gagal sebelum ada staging. |
+| OCP_003 | 2 | Staging berisi data atau partisi dengan nama lain sudah ada. Objek lama tetap utuh. |
+| OCP_004 | 2 | ID duplikat atau NULL di tengah COPY. Sesi kedua hanya melihat batch sebelumnya. |
+| OCP_005 | 2 | Simulasi unit kehilangan konfirmasi COMMIT atau ROLLBACK. Satu percobaan COPY, lalu UnconfirmedBatch. |
+| OCP_006 | 5 | COUNT, SUM, SUM satu sisi NULL, UUID atau tanggal salah. [Validasi](../../etl/validation/outstanding_gadai.py) menolak perubahan walau agregat lain cocok. |
+| OCP_007 | 1 | Transaksi luar aktif. Loader menolak COPY agar setiap COMMIT benar-benar mandiri. |
+
+OCP_005 memakai objek tiruan. Lima belas kasus lainnya menggunakan PostgreSQL sementara. Untuk uji dua database lihat [alur outstanding](PIPELINES.md#transfer-outstanding-tahap-14).
+
 ## [test_partition.py](../../tests/load/test_partition.py)
 
 Memakai database uji · Prioritas tinggi
