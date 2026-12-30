@@ -35,11 +35,22 @@ def isolate_notifications(monkeypatch, tmp_path):
     monkeypatch.setattr("etl.notifications.queue.DIRECTORY", tmp_path / "queue")
 
 
+_EXTRACT_NOTES = pytest.StashKey[dict[str, list[str]]]()
+
+
+@pytest.fixture
+def extract_record(request):
+    """Pertahankan bukti sebelum dan sesudah teardown untuk laporan sesi."""
+    notes = request.config.stash.setdefault(_EXTRACT_NOTES, {})
+    return notes.setdefault(request.node.nodeid, []).append
+
+
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     """Simpan satu hasil per kasus, termasuk kegagalan setup atau teardown."""
     if config.option.collectonly:
         return
     results = {}
+    extract_notes = config.stash.get(_EXTRACT_NOTES, {})
     for status in ("passed", "skipped", "xfailed", "xpassed", "failed", "error"):
         for report in terminalreporter.stats.get(status, ()):
             results[report.nodeid] = status
@@ -58,5 +69,8 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     for node, status in sorted(results.items()):
         label = node.replace("|", "&#124;")
         lines.append(f"| `{label}` | {status} |")
+    for node, notes in sorted(extract_notes.items()):
+        lines.extend(["", f"## {node}", ""])
+        lines.extend(f"- {note}" for note in notes)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     terminalreporter.write_line(f"Laporan pytest: {path}")
